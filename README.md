@@ -1,6 +1,6 @@
 # PertVI: Disentangled Variational Inference for Perturbation Response
 
-[![PyPI version](https://img.shields.io/badge/pypi-v0.3.0-blue.svg)](https://pypi.org)
+[![Release](https://img.shields.io/badge/version-v0.5.6-blue.svg)](https://github.com/lenore-yue/PertVI/tree/v0.5.6)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-brightgreen.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-orange.svg)](https://pytorch.org/)
 [![scvi-tools](https://img.shields.io/badge/built%20with-scvi--tools-purple.svg)](https://scvi-tools.org/)
@@ -16,67 +16,60 @@ Specifically, PertVI uses three latent encoders operating without perturbation o
 
 ## Installation
 
-Install `pertvi` from source in Python >= 3.9 (requires `torch>=2.0`, `scvi-tools>=1.0`, `scanpy`, `numpy`, and `pandas`):
+Install `pertvi` from source in Python >= 3.9 (requires `torch>=2.0`, `scvi-tools>=1.0`, `scanpy`, `numpy`, `pandas`, `scipy`, and `scikit-learn`):
 
 ```bash
-git clone https://github.com/lenore-yue/PertVI.git
+git clone -b v0.5.6 https://github.com/lenore-yue/PertVI.git
 cd PertVI
 pip install -e .
 ```
 
 ## Quickstart
 
-PertVI takes raw UMI counts, a boolean mask of canonical S and G2/M cell-cycle marker genes in `adata.var["is_cycle_gene"]` (retained alongside highly variable genes), and a float treatment indicator in `adata.obs["is_treated"]` (`0.0` for unperturbed controls, `1.0` for perturbed cells).
+PertVI takes raw UMI counts (with GO cell-cycle pathway masking enabled automatically by default; optionally supplemented by a custom boolean `adata.var["is_cycle_gene"]` column) and registers perturbation/control groups directly via `PertVI.setup_anndata` and `control_groups`.
 
 ```python
-import numpy as np
 import scanpy as sc
+import pertvi
 from pertvi import PertVI
 
 adata = sc.read_h5ad("perturbation_screen.h5ad")
 
-# 1. Flag canonical cell-cycle marker genes (required before initializing PertVI)
-cycle_genes = ["PCNA", "TYMS", "MCM6", "TOP2A", "CCNB1", "MKI67"]  # e.g., Tirosh et al. S + G2/M set
-adata.var["is_cycle_gene"] = adata.var_names.isin(cycle_genes)
-
-# 2. Define float treatment mask: 0.0 for controls, 1.0 for perturbed cells
-adata.obs["is_treated"] = np.where(
-    adata.obs["perturbation"] == "NTC", 0.0, 1.0
-).astype(np.float32)
-
-# 3. Register AnnData fields
+# 1. Register AnnData fields (raw UMI counts + optional donor/batch + perturbation key)
 PertVI.setup_anndata(
     adata,
     layer="counts",
     batch_key="donor",
     sample_key="perturbation",
-    treatment_mask_key="is_treated",
 )
 
-# 4. Initialize and train model
+# 2. Initialize and train Causal-OT PertVI (universal 200-epoch defaults)
 model = PertVI(
     adata,
-    n_latent_cycle=3,
-    n_latent_state=30,
-    n_latent_ood=10,
-    cycle_gene_mask_key="is_cycle_gene",
+    control_groups=["NTC"],
 )
 model.train(
-    max_epochs=400,
-    warmup_epochs=50,
-    anneal_epochs=100,
+    max_epochs=200,
+    lr=1e-3,
+    weight_decay=1e-4,
+    n_epochs_kl_warmup=30,
     batch_size=256,
-    early_stopping=True,
+    early_stopping=False,
 )
 
-# 5. Extract disentangled latent representations
-# Dict keys: "u_cycle", "u_state", "v_ood", "z_cycle", "z_state", "z_shift", "z_base", "z_final"
-latents = model.get_latent_representation()
-adata.obsm["X_u_cycle"] = latents["u_cycle"]
-adata.obsm["X_u_state"] = latents["u_state"]
-adata.obsm["X_v_ood"] = latents["v_ood"]
-adata.obsm["X_z_cycle"] = latents["z_cycle"]
-adata.obsm["X_z_state"] = latents["z_state"]
+# 3. Extract disentangled latent spaces into adata.obsm["X_<key>"]
+# Keys: "u_cycle", "u_state", "v_ood", "z_cycle", "z_state", "z_shift", "z_base", "z_final"
+latents = model.get_disentangled_latents(adata, populate_obsm=True)
+
+# Optional perturbation-focused view [0.5 * z_act, z_perp] for single-cell k-NN / UMAP
+z_view = pertvi.build_z_state_view(
+    adata,
+    z_act_scale=0.5,
+    obsm_key_out="X_z_state_view",
+)
+
+# Optional pure basal denoised expression on u_state (z_cycle = 0, z_perp = 0)
+basal_expr = model.get_basal_denoised_expression(adata, return_log1p_cp10k=True)
 
 model.save("pertvi_model/", overwrite=True)
 ```
@@ -99,15 +92,20 @@ elsd = pertvi.compute_elsd(
 )
 alignment = pertvi.compute_pairwise_alignment(elsd, metric="cosine")
 
-# 2. Gene- and pathway-level Counterfactual Causal Scores (CCS)
-ccs_gene = pertvi.compute_ccs(
+# 2. Gene- and pathway-level Counterfactual Causal Scores (Coupled-CCS vs. State-CCS)
+ccs_coupled = pertvi.compute_coupled_ccs(
     adata,
     model,
     condition_key="condition",
     pert_key="perturbation",
     control_group="NTC",
-    latent_key="X_u_state",
-    inject_film=True,  # Coupled-CCS (default); set False for State-CCS
+)
+ccs_state = pertvi.compute_state_ccs(
+    adata,
+    model,
+    condition_key="condition",
+    pert_key="perturbation",
+    control_group="NTC",
 )
 
 pathway_dict = {"TCR_Signaling": ["CD3D", "ZAP70", "LAT"]}
