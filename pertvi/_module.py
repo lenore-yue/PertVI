@@ -471,6 +471,7 @@ class PertVIModule(BaseModuleClass):
         self.register_buffer("ctrl_cp_diag_res", torch.full((self.n_input,), 0.25, dtype=torch.float32), persistent=True)
         self.register_buffer("nu_cp_bar", torch.tensor(0.25, dtype=torch.float32), persistent=True)
         self.register_buffer("eb_noise_orth", torch.tensor(1.0, dtype=torch.float32), persistent=True)
+        self.register_buffer("g_eff_ctrl_orth", torch.tensor(float(max(self.n_input, 1)), dtype=torch.float32), persistent=True)
         self.register_buffer("w_raw_stage_b", torch.zeros((self.n_input, self.n_latent_orth), dtype=torch.float32), persistent=True)
 
         # Smooth softplus-bounded gene dispersion parameter px_r
@@ -690,24 +691,29 @@ class PertVIModule(BaseModuleClass):
         ).mean(dim=0)
         psi_ctrl = torch.clamp(psi_ctrl, min=1e-8)
 
-        # 3. Variance-stabilized CP10K log-expression pullback metric G_F = diag(J_0^2 + 1e-4)
+        # 3. Variance-stabilized CP10K log-expression pullback metric G_F = diag(J_0^2 + 1e-2)
         #    and within-batch centered control log1p(CP10K) PCs for active trajectory exclusion
         m_state_cpu = self.generative_net.m_state.detach().cpu()
         m_ood_cpu = self.generative_net.m_ood.detach().cpu()
         cyc_m_cpu = self.generative_net.cycle_gene_mask.detach().cpu()
+        r_ctrl_supp = (sum_rel_ctrl > 0.0).to(torch.float32)
+        if float((m_state_cpu * r_ctrl_supp).sum().item()) < float(max(self.n_latent_state + 4, 8)):
+            r_ctrl_supp = torch.ones_like(m_state_cpu)
+        m_supp_cpu = m_state_cpu * r_ctrl_supp
+        m_supp_64 = m_supp_cpu.to(torch.float64)
 
         mu_bar_0_64 = 1e4 * p_ctrl.to(torch.float64)
         j0_64 = mu_bar_0_64 / (1.0 + mu_bar_0_64)
-        gf_rate_64 = j0_64.pow(2) + 1e-4
-        gf_sqrt_64 = m_state_cpu.to(torch.float64) * torch.sqrt(gf_rate_64)
-        gf_pinv_sqrt_64 = m_state_cpu.to(torch.float64) / torch.sqrt(gf_rate_64)
+        gf_rate_64 = j0_64.pow(2) + 1e-2
+        gf_sqrt_64 = m_supp_64 * torch.sqrt(gf_rate_64)
+        gf_pinv_sqrt_64 = m_supp_64 / torch.sqrt(gf_rate_64)
 
         y_ctrl_all = torch.log1p(1e4 * rel_x_ctrl)
         y_ctrl_mean_global = y_ctrl_all.mean(dim=0)
         self.inference_net.y_ctrl_cp_0.copy_(
-            (y_ctrl_mean_global * m_state_cpu).to(device=dev, dtype=torch.float32)
+            (y_ctrl_mean_global * m_supp_cpu).to(device=dev, dtype=torch.float32)
         )
-        b_cp_init = (y_ctrl_mean_global - torch.log1p(1e4 * p_ctrl)) * m_state_cpu
+        b_cp_init = (y_ctrl_mean_global - torch.log1p(1e4 * p_ctrl)) * m_supp_cpu
         self.b_cp_ctrl_0.copy_(b_cp_init.to(device=dev, dtype=torch.float32))
         self.s_ru_ctrl_cp.zero_()
         self.s_uu_ctrl_cp.copy_(torch.eye(self.n_latent_act, device=dev, dtype=torch.float32))
@@ -721,6 +727,7 @@ class PertVIModule(BaseModuleClass):
         self.u_ctrl_buf_ptr.fill_(0)
         self.u_ctrl_buf_valid.fill_(False)
         self.r_ood_ctrl_mean.zero_()
+        self.generative_net.W_denovo.data.zero_()
         self.generative_net.q_ctrl_ood.zero_()
         self.generative_net.v_bbp_cycfree.zero_()
         self.generative_net.k_bbp_cycfree.fill_(0)
@@ -817,12 +824,13 @@ class PertVIModule(BaseModuleClass):
             y_cyc_svd = y_ctrl_cyc
             n_dof_y_eff = float(n_dof_y)
 
-        g_eff_st = float(max(float((m_state_cpu > 0.5).sum().item()), 1.0))
+        g_eff_st = float(max(float((m_supp_cpu > 0.5).sum().item()), 1.0))
         svd_dev = dev if dev.type == "cuda" else torch.device("cpu")
+        svd_dt_cf = torch.float64 if y_nollo_svd.shape[0] <= 2048 else torch.float32
         u_cy_cf_64 = None
         if y_cyc_svd.shape[0] >= 4 and float((cyc_m_cpu > 0.5).sum().item()) >= 2.0:
             u_cy, s_cy, _ = torch.linalg.svd(
-                y_cyc_svd.to(device=svd_dev, dtype=torch.float32), full_matrices=False
+                y_cyc_svd.to(device=svd_dev, dtype=svd_dt_cf), full_matrices=False
             )
             s_cy_64 = s_cy.detach().cpu().to(torch.float64)
             if s_cy_64.numel() > 0 and float(s_cy_64[0].item()) > 1e-6:
@@ -833,12 +841,12 @@ class PertVIModule(BaseModuleClass):
                         u_cy[:, :k_cy_cf].detach().cpu().to(torch.float64), mode="reduced"
                     )
 
-        # Fix F2: Cycle-residualized BBP state basis v_bbp_cycfree (k_cf <= 4; U_cy strictly here)
+        # Fix F2 & F12a: Cell-space cycle-residualized BBP state basis v_bbp_cycfree (k_cf <= 4)
         v_cf_64 = torch.zeros((self.n_input, 0), dtype=torch.float64)
         ell_cf_top = torch.zeros((0,), dtype=torch.float64)
         dom_cf = torch.zeros((0,), dtype=torch.bool)
         k_cf_actual = 0
-        if y_nollo_svd.shape[0] >= 2 and float((m_state_cpu > 0.5).sum().item()) >= 1.0:
+        if y_nollo_svd.shape[0] >= 2 and g_eff_st >= 1.0:
             y_st_w_64 = y_nollo_svd.to(torch.float64) * gf_sqrt_64.unsqueeze(0)
             if u_cy_cf_64 is not None and u_cy_cf_64.shape[1] > 0:
                 y_st_w_res_64 = y_st_w_64 - u_cy_cf_64 @ (u_cy_cf_64.t() @ y_st_w_64)
@@ -847,7 +855,7 @@ class PertVIModule(BaseModuleClass):
                 y_st_w_res_64 = y_st_w_64
                 n_dof_cf = max(n_dof_y_eff, 1.0)
             _, s_cf_dev, vh_cf_dev = torch.linalg.svd(
-                y_st_w_res_64.to(device=svd_dev, dtype=torch.float32), full_matrices=False
+                y_st_w_res_64.to(device=svd_dev, dtype=svd_dt_cf), full_matrices=False
             )
             k_cf_cap = min(4, int(s_cf_dev.numel()))
             if k_cf_cap > 0:
@@ -871,13 +879,13 @@ class PertVIModule(BaseModuleClass):
                 k_cf_try = min(n_bbp_cf, 4, int(vh_cf_dev.shape[0]))
                 if k_cf_try > 0:
                     v_cf_raw = (
-                        m_state_cpu.to(torch.float64).unsqueeze(1)
+                        m_supp_64.unsqueeze(1)
                         * vh_cf_dev[:k_cf_try].detach().cpu().to(torch.float64).t()
                     )
                     v_cf_orth = self.generative_net._orth_cols_64(v_cf_raw)
                     k_cf_actual = int(v_cf_orth.shape[1])
                     if k_cf_actual > 0:
-                        v_cf_64 = m_state_cpu.to(torch.float64).unsqueeze(1) * v_cf_orth
+                        v_cf_64 = m_supp_64.unsqueeze(1) * v_cf_orth
                         ell_cf_top = ell_cf[:k_cf_actual]
                         rv_cf = float(ell_cf_top.pow(2).sum().item()) / max(
                             float(ell_cf_top.sum().item()), 1e-8
@@ -890,16 +898,15 @@ class PertVIModule(BaseModuleClass):
 
         v_ctrl_pc = torch.zeros((self.n_input, self.n_latent_act), dtype=torch.float64)
         v_ctrl_pc_dom = torch.zeros((self.n_input, 0), dtype=torch.float64)
-        sigma_prog_val = 1.0
-        if y_ctrl_svd.shape[0] >= 2 and float((m_state_cpu > 0.5).sum().item()) >= 1.0:
-            y_ctrl_w_svd = y_ctrl_svd * gf_sqrt_64.to(torch.float32).unsqueeze(0)
+        if y_ctrl_svd.shape[0] >= 2 and g_eff_st >= 1.0:
+            y_ctrl_w_svd = y_ctrl_svd.to(torch.float64) * gf_sqrt_64.unsqueeze(0)
             _, s_ctrl_pc, vh_ctrl_pc = torch.linalg.svd(
-                y_ctrl_w_svd.to(device=svd_dev, dtype=torch.float32), full_matrices=False
+                y_ctrl_w_svd.to(device=svd_dev, dtype=svd_dt_cf), full_matrices=False
             )
             k_pc = min(self.n_latent_act, int(s_ctrl_pc.numel()))
             if k_pc > 0:
                 v_top_pc = vh_ctrl_pc[:k_pc].detach().cpu().to(torch.float64).t()
-                v_ctrl_pc[:, :k_pc] = m_state_cpu.to(torch.float64).unsqueeze(1) * v_top_pc
+                v_ctrl_pc[:, :k_pc] = m_supp_64.unsqueeze(1) * v_top_pc
                 lam_c = (s_ctrl_pc.detach().cpu().to(torch.float64).pow(2)) / n_dof_y_eff
                 gam_c = g_eff_st / n_dof_y_eff
                 tot_lam_c = float(lam_c.sum().item())
@@ -1052,11 +1059,9 @@ class PertVIModule(BaseModuleClass):
         p_st_num = m_state_cpu * p_ctrl
         p_state_tilde = p_st_num / p_st_num.sum().clamp(min=1e-12)
 
-        r_ctrl_supp = (sum_rel_ctrl > 0.0).to(torch.float32)
-
-        self.generative_net.sigma_prog.fill_(float(sigma_prog_val))
         self.generative_net.p_ctrl.copy_(p_ctrl.to(dev))
         self.generative_net.r_ctrl_support.copy_(r_ctrl_supp.to(dev))
+        self.inference_net.r_ctrl_support.copy_(r_ctrl_supp.to(dev))
         self.generative_net.p_state_tilde.copy_(p_state_tilde.to(dev))
         log_p_ctrl = torch.log(p_ctrl.clamp(min=1e-12)).to(dev)
         eta_ctrl_0 = self.generative_net._center_state_logits(log_p_ctrl.unsqueeze(0)).squeeze(0)
@@ -1068,8 +1073,15 @@ class PertVIModule(BaseModuleClass):
         self.generative_net.refresh_projector_guards()
 
         if self.inference_net.use_go_cycle_encoder:
+            b_off_ctrl = (
+                self.inference_net.batch_cp10k_offset[
+                    b_ctrl.to(self.inference_net.batch_cp10k_offset.device)
+                ]
+                if self.use_batch
+                else None
+            )
             self.inference_net.encoder_cycle.update_empirical_go_ema(
-                x_ctrl.to(dev), initialize=True
+                x_ctrl.to(dev), initialize=True, batch_offset=b_off_ctrl
             )
 
         # 5. Chunked batch-matched log1p(CP10K) pseudobulk warm-start on train_idx
@@ -1097,7 +1109,7 @@ class PertVIModule(BaseModuleClass):
         m_st_64 = m_state_cpu.to(torch.float64)
         y_ctrl_all_64 = y_ctrl_all.to(torch.float64)
         mean_y_ctrl_0 = y_ctrl_all_64.mean(dim=0)
-        b_cp_init_64 = (mean_y_ctrl_0 - torch.log1p(1e4 * p_ctrl_64)) * m_st_64
+        b_cp_init_64 = (mean_y_ctrl_0 - torch.log1p(1e4 * p_ctrl_64)) * m_supp_64
         self.b_cp_ctrl_0.copy_(b_cp_init_64.to(device=dev, dtype=torch.float32))
         cnt_ctrl_b = torch.zeros(n_b_eff, dtype=torch.float64)
         mean_y_ctrl_b = torch.zeros((n_b_eff, self.n_input), dtype=torch.float64)
@@ -1145,22 +1157,13 @@ class PertVIModule(BaseModuleClass):
                     n_eff_s[s] = w_tot
                     w_tilde_sb[s] /= w_tot
 
-        # Fix F2 & F3: Strict dom_cf exclusion + Analytical Dunnett + Srivastava Wishart G_eff + 2*sigma_TW
+        # Fix F2, F3 & F12a: Safe BBP exclusion + Dunnett whitening + Srivastava Wishart G_eff + 2*sigma_TW
         q0_cpu = self.generative_net.q0_state.detach().cpu().to(torch.float64)
-        v_dom_excl = v_cf_64[:, dom_cf] if bool(dom_cf.any()) else v_ctrl_pc_dom
-        b_excl_raw = m_st_64.unsqueeze(1) * torch.cat([q0_cpu, v_dom_excl], dim=1)
-        u_ex, s_ex, _ = torch.linalg.svd(b_excl_raw, full_matrices=False)
-        if s_ex.numel() > 0 and float(s_ex[0].item()) > 1e-12:
-            b_excl = m_st_64.unsqueeze(1) * u_ex[:, s_ex > (1e-8 * s_ex[0])]
-        else:
-            b_excl = torch.zeros((self.n_input, 0), dtype=torch.float64)
-
-        delta_y_w = delta_y * gf_sqrt_64.unsqueeze(0) * m_st_64.unsqueeze(0)
-        dy_w_perp = (delta_y_w - (delta_y_w @ b_excl) @ b_excl.t()) * m_st_64.unsqueeze(0)
-
+        delta_y_w = delta_y * gf_sqrt_64.unsqueeze(0) * m_supp_64.unsqueeze(0)
         trt_rows = n_eff_s > 0.0
         self.n_eff_train.copy_(n_eff_s.to(device=dev, dtype=torch.float32))
         n_trt_groups = int(trt_rows.sum().item())
+        inv_sqrt_dun = None
         if n_trt_groups >= 1:
             wt_trt = w_tilde_sb[trt_rows]
             cnt_trt_sb = cnt_sb[trt_rows]
@@ -1171,7 +1174,23 @@ class PertVIModule(BaseModuleClass):
             sig_dun = 0.5 * (torch.diag(diag_dun) + off_dun + (torch.diag(diag_dun) + off_dun).t())
             ev_dun, v_dun = torch.linalg.eigh(sig_dun)
             inv_sqrt_dun = (v_dun * (1.0 / torch.sqrt(ev_dun.clamp(min=1e-12))).unsqueeze(0)) @ v_dun.t()
-            m_for_svd = (inv_sqrt_dun @ dy_w_perp[trt_rows]) * m_st_64.unsqueeze(0)
+
+        v_dom_excl = v_cf_64[:, dom_cf] if bool(dom_cf.any()) else v_ctrl_pc_dom
+        if k_cf_actual > 0:
+            if bool(trt_rows.any()):
+                max_dy_sq = (delta_y_w[trt_rows] @ v_cf_64).pow(2).max(dim=0).values
+                safe_cf = dom_cf | (max_dy_sq <= 4.0 * ell_cf_top)
+                v_ctrl_pc_safe = v_cf_64[:, safe_cf] if bool(safe_cf.any()) else v_dom_excl
+            else:
+                v_ctrl_pc_safe = v_cf_64
+        else:
+            v_ctrl_pc_safe = v_ctrl_pc_dom
+
+        b_excl_raw = m_supp_64.unsqueeze(1) * torch.cat([q0_cpu, v_ctrl_pc_safe[:, :4]], dim=1)
+        b_excl = m_supp_64.unsqueeze(1) * self.generative_net._orth_cols_64(b_excl_raw)
+        dy_w_perp = (delta_y_w - (delta_y_w @ b_excl) @ b_excl.t()) * m_supp_64.unsqueeze(0)
+        if inv_sqrt_dun is not None:
+            m_for_svd = (inv_sqrt_dun @ dy_w_perp[trt_rows]) * m_supp_64.unsqueeze(0)
         else:
             m_for_svd = torch.sqrt(n_eff_s).unsqueeze(1) * dy_w_perp
 
@@ -1179,22 +1198,22 @@ class PertVIModule(BaseModuleClass):
         keep_mp = int((s_mp > 1e-8).sum().item()) if s_mp.numel() > 0 else 0
         r_svd = min(keep_mp, self.n_latent_orth, int(vh_mp.shape[0]))
         v_svd = (
-            m_st_64.unsqueeze(1) * vh_mp[:r_svd].t()
+            m_supp_64.unsqueeze(1) * vh_mp[:r_svd].t()
             if r_svd > 0
             else torch.zeros((self.n_input, 0), dtype=torch.float64)
         )
 
-        # Apples-to-Apples Srivastava unbiased Wishart G_eff (Y_perp WITHOUT U_cy subtraction) + 2*sigma_TW
+        # Apples-to-Apples Srivastava unbiased Wishart G_eff + 2*sigma_TW
         lam_mp = s_mp.pow(2)
         k_trt = int(lam_mp.numel())
         t1_perp = 0.0
         t2_sriv = 0.0
-        if y_nollo_svd.shape[0] >= 2 and float((m_state_cpu > 0.5).sum().item()) >= 1.0:
+        if y_nollo_svd.shape[0] >= 2 and g_eff_st >= 1.0:
             y_nl_w_64 = y_nollo_svd.to(torch.float64) * gf_sqrt_64.unsqueeze(0)
             y_ctrl_perp = (
-                (y_nl_w_64 - (y_nl_w_64 @ b_excl) @ b_excl.t()) * m_st_64.unsqueeze(0)
+                (y_nl_w_64 - (y_nl_w_64 @ b_excl) @ b_excl.t()) * m_supp_64.unsqueeze(0)
                 if b_excl.shape[1] > 0
-                else y_nl_w_64 * m_st_64.unsqueeze(0)
+                else y_nl_w_64 * m_supp_64.unsqueeze(0)
             )
             n_dof_p = max(n_dof_y_eff, 1.0)
             t1_perp = float(y_ctrl_perp.pow(2).sum().item()) / n_dof_p
@@ -1204,6 +1223,7 @@ class PertVIModule(BaseModuleClass):
                 (gram_fro2 - n_dof_p * (t1_perp ** 2)) / (n_dof_p * (n_dof_p + 1.0)), 1e-12
             )
 
+        g_eff_ctrl = float(max(self.n_input, 1))
         if k_trt >= 1 and t1_perp > 0.0:
             g_eff_ctrl = max((t1_perp ** 2) / max(t2_sriv, 1e-12), 1.0)
             k_eff_f = float(max(k_trt, 1))
@@ -1220,6 +1240,7 @@ class PertVIModule(BaseModuleClass):
             mp_edge_cp = max(0.1 * float(lam_mp[-1].item()), 1e-6)
         else:
             mp_edge_cp = 1.0
+        self.g_eff_ctrl_orth.fill_(float(g_eff_ctrl))
         self.eb_mp_edge_orth.fill_(float(mp_edge_cp))
 
         if r_svd > 0 and bool(trt_rows.any()):
@@ -1233,9 +1254,9 @@ class PertVIModule(BaseModuleClass):
             sigma_prog_val = float(max(sig_part_bbp, 0.25))
         else:
             sigma_prog_val = 1.0
+        self.generative_net.u_act_reliability.fill_(1.0)
         self.generative_net.sigma_prog.fill_(float(sigma_prog_val))
 
-        # Complete orthonormal columns on m_state == 1 if S_nonctrl < D_perp (gf_sqrt-weighted raw draws)
         if r_svd < self.n_latent_orth:
             rem = self.n_latent_orth - r_svd
             gen_comp = torch.Generator(device="cpu")
@@ -1246,9 +1267,9 @@ class PertVIModule(BaseModuleClass):
             cur_basis = torch.cat([b_excl, v_svd], dim=1)
             if cur_basis.shape[1] > 0:
                 z_fill = z_fill - cur_basis @ (cur_basis.t() @ z_fill)
-            z_fill = m_st_64.unsqueeze(1) * z_fill
+            z_fill = m_supp_64.unsqueeze(1) * z_fill
             q_fill, _ = torch.linalg.qr(z_fill, mode="reduced")
-            q_fill = m_st_64.unsqueeze(1) * q_fill
+            q_fill = m_supp_64.unsqueeze(1) * q_fill
             v_perp = torch.cat([v_svd, q_fill[:, :rem]], dim=1)
         else:
             v_perp = v_svd[:, : self.n_latent_orth]
@@ -1260,6 +1281,15 @@ class PertVIModule(BaseModuleClass):
         self.w_raw_stage_b.copy_(
             w_raw_warm.to(device=self.w_raw_stage_b.device, dtype=torch.float32)
         )
+
+        max_k_bbp = int(self.generative_net.b_ctrl_bbp_excl.shape[1])
+        k_bbp_save = min(int(b_excl.shape[1]), max_k_bbp)
+        self.generative_net.b_ctrl_bbp_excl.zero_()
+        if k_bbp_save > 0:
+            self.generative_net.b_ctrl_bbp_excl[:, :k_bbp_save].copy_(
+                b_excl[:, :k_bbp_save].to(device=dev, dtype=torch.float64)
+            )
+        self.generative_net.n_ctrl_bbp_excl.fill_(int(k_bbp_save))
 
         # 6. Calibrate Stage-1B log1p(CP10K) precision & BBP Spiked-Basis Wiener g-prior warm-start
         w_orth_init_dev, w_orth_w_init_dev = self.generative_net.get_stiefel_basis(
@@ -1305,7 +1335,11 @@ class PertVIModule(BaseModuleClass):
         tau_gam_64 = 1.0 / (n_s_64 * v_gam).clamp(min=1e-8)
         tau_cyc_64 = 1.0 / (n_s_64 * v_cyc).clamp(min=1e-8)
 
-        alpha_mle = ((delta_y_w * m_st_64.unsqueeze(0)) @ v_perp) / max(sigma_prog_val, 1e-6)
+        vj0_64 = j0_64.unsqueeze(1) * v_perp
+        vj0_nrm2_64 = vj0_64.pow(2).sum(dim=0).clamp(min=1e-4)
+        alpha_mle = (dy_w_perp @ vj0_64) / (
+            max(sigma_prog_val, 1e-6) * vj0_nrm2_64.unsqueeze(0)
+        )
         lam_modes = torch.zeros(self.n_latent_orth, dtype=torch.float64)
         if r_svd > 0:
             lam_modes[:r_svd] = lam_mp[:r_svd]
@@ -1317,48 +1351,22 @@ class PertVIModule(BaseModuleClass):
             ell_modes_64 / (ell_modes_64 + mp_edge_safe),
             torch.zeros_like(ell_modes_64),
         )
-        # Fix F2: Strict safe_bbp guard on cycle-free v_cf_64 (k_ex <= 4 max; <1% ISG in b_ctrl_bbp_excl)
-        if k_cf_actual > 0:
-            if bool(trt_rows.any()):
-                dy_proj_sq = ((delta_y_w[trt_rows] * m_st_64.unsqueeze(0)) @ v_cf_64).pow(2)
-                max_dy_sq = dy_proj_sq.max(dim=0).values
-                safe_cf = dom_cf | (max_dy_sq <= 2.0 * ell_cf_top)
-                v_ctrl_pc_safe = v_cf_64[:, safe_cf] if bool(safe_cf.any()) else v_dom_excl
-            else:
-                v_ctrl_pc_safe = v_cf_64
-        else:
-            v_ctrl_pc_safe = v_ctrl_pc_dom
-
-        max_k_bbp = int(self.generative_net.b_ctrl_bbp_excl.shape[1])
-        b_enc_excl = m_st_64.unsqueeze(1) * self.generative_net._orth_cols_64(
-            m_st_64.unsqueeze(1) * torch.cat([q0_cpu, v_ctrl_pc_safe[:, :4]], dim=1)
-        )
-        b_enc_excl = b_enc_excl[:, :max_k_bbp]
-
         v_dom_src = v_cf_64 if k_cf_actual > 0 else v_ctrl_pc_dom
         max_k_dom = min(int(self.v_ctrl_dom_w.shape[1]), 4)
         k_dom_save = min(int(v_dom_src.shape[1]), max_k_dom)
         self.v_ctrl_dom_w.zero_()
         if k_dom_save > 0:
             v_dom_proj_64 = (
-                m_st_64.unsqueeze(1) * gf_sqrt_64.unsqueeze(1) * v_dom_src[:, :k_dom_save]
+                m_supp_64.unsqueeze(1) * gf_sqrt_64.unsqueeze(1) * v_dom_src[:, :k_dom_save]
             )
             self.v_ctrl_dom_w[:, :k_dom_save].copy_(
                 v_dom_proj_64.to(device=dev, dtype=torch.float32)
             )
         self.n_ctrl_dom.fill_(int(k_dom_save))
 
-        k_bbp_save = min(int(b_enc_excl.shape[1]), max_k_bbp)
-        self.generative_net.b_ctrl_bbp_excl.zero_()
-        if k_bbp_save > 0:
-            self.generative_net.b_ctrl_bbp_excl[:, :k_bbp_save].copy_(
-                b_enc_excl[:, :k_bbp_save].to(device=dev, dtype=torch.float64)
-            )
-        self.generative_net.n_ctrl_bbp_excl.fill_(int(k_bbp_save))
-
         eta_modes_64 = torch.clamp(eta_raw_64, min=0.0, max=1.0)
 
-        d_eff_64 = float(eta_modes_64.sum().clamp(min=1.0).item())
+        d_eff_w_64 = float((eta_modes_64 * vj0_nrm2_64).sum().clamp(min=1e-4).item())
         nv_64 = (n_s_64 * v0_mean).clamp(min=1e-8)
         sig_m_64 = eta_modes_64 > 0.10
         if not bool(sig_m_64.any()):
@@ -1373,13 +1381,14 @@ class PertVIModule(BaseModuleClass):
             * d_sub_64
             * max(k_trt_eff - d_sub_64, 0.0)
             / ((k_trt_eff ** 2) * (k_trt_eff + 2.0))
+            + (mu_sub_64 ** 2) * (2.0 / max(float(g_eff_ctrl), 1.0))
         )
         q_bar0_64 = min(mu_sub_64, 1.0) * mp_edge_safe
         sig_q0_64 = max(sig_sub_64 * mp_edge_safe, 1e-4)
         q_mle_64 = (
             n_eff_s
             * (sigma_prog_val ** 2)
-            * alpha_mle[:, sig_m_64].pow(2).sum(dim=-1)
+            * (vj0_nrm2_64[sig_m_64].unsqueeze(0) * alpha_mle[:, sig_m_64].pow(2)).sum(dim=-1)
         )
         p_act_64 = torch.sigmoid(
             torch.clamp((q_mle_64 - (q_bar0_64 + 2.0 * sig_q0_64)) / sig_q0_64, min=-30.0, max=30.0)
@@ -1388,21 +1397,24 @@ class PertVIModule(BaseModuleClass):
         tau_orth_64 = torch.clamp(
             p_act_64
             * torch.clamp(q_mle_64 - q_bar0_64, min=0.0)
-            / (n_eff_s.clamp(min=1.0) * (sigma_prog_val ** 2) * d_eff_64).clamp(min=1e-8)
+            / (n_eff_s.clamp(min=1.0) * (sigma_prog_val ** 2) * d_eff_w_64).clamp(min=1e-8)
             + c_orth_64 / nv_64,
             min=1e-12,
         )
-        w_s_64 = nv_64 * tau_orth_64
+        w_s_64 = (n_s_64.unsqueeze(1) * h_modes_64.unsqueeze(0)).clamp(min=1e-8) * tau_orth_64.unsqueeze(1)
         eta_amp_64 = torch.sqrt(eta_modes_64)
-        f_bbp_64 = (w_s_64 / (1.0 + w_s_64)).unsqueeze(1) * eta_amp_64.unsqueeze(0)
+        f_bbp_64 = (w_s_64 / (1.0 + w_s_64)) * eta_amp_64.unsqueeze(0)
         alpha_shrunk = f_bbp_64 * alpha_mle
 
         non_ctrl_64 = (1.0 - ctrl_flags_cpu.to(torch.float64)).unsqueeze(1)
+        st_film_init = self.inference_net.split_film_transition.state_film
+        eb_act_mask = (eta_modes_64 > 0.0).to(device=dev, dtype=torch.float32)
+        st_film_init.eb_active_orth.copy_(eb_act_mask)
         alpha_init = (alpha_shrunk * non_ctrl_64).to(
-            device=dev,
-            dtype=self.inference_net.split_film_transition.state_film.alpha_orth_table.dtype,
+            device=dev, dtype=st_film_init.alpha_orth_table.dtype
         )
-        self.inference_net.split_film_transition.state_film.alpha_orth_table.data.copy_(alpha_init)
+        st_film_init.alpha_orth_table.data.copy_(alpha_init * eb_act_mask.unsqueeze(0))
+        st_film_init.gamma_orth_u.data.mul_(eb_act_mask.view(1, -1, 1))
 
         self.eb_ell_orth.copy_(ell_modes_64.to(device=dev, dtype=torch.float32))
         self.eb_eta_orth.copy_(eta_modes_64.to(device=dev, dtype=torch.float32))
@@ -1999,10 +2011,21 @@ class PertVIModule(BaseModuleClass):
             sig_p_s = self.generative_net.sigma_prog.to(
                 device=w_orth.device, dtype=w_orth.dtype
             )
-            dh_perp_s = F.linear(enc["delta_z_orth_sample"], sig_p_s * w_orth)
+            eb_act_s1a = (
+                self.inference_net.split_film_transition.state_film.eb_active_orth.detach()
+                .to(w_orth.device, w_orth.dtype)
+                .unsqueeze(0)
+            )
+            z_perp_s = eb_act_s1a * enc["delta_z_orth_sample"]
+            w_dn_s = self.generative_net.get_denovo_weight().to(
+                device=w_orth.device, dtype=w_orth.dtype
+            )
+            dh_perp_s = F.linear(z_perp_s, sig_p_s * w_orth)
+            dh_dn_s = F.linear(z_perp_s.detach(), w_dn_s)
+            dh_dn_routed = dh_dn_s.detach() + w_on * (dh_dn_s - dh_dn_s.detach())
             eta_base_sample = h_cycle_s + h_cyc_pleio_s + h_act_routed + h_batch_s
-            eta_on_sample = eta_base_sample + dh_perp_s
-            eta_stage1a_sample = eta_base_sample + dh_perp_s.detach()
+            eta_on_sample = eta_base_sample + dh_perp_s + dh_dn_routed
+            eta_stage1a_sample = eta_base_sample + dh_perp_s.detach() + dh_dn_routed
 
             p_c_s = self.generative_net.p_ctrl.to(
                 device=h_act_routed.device, dtype=h_act_routed.dtype
@@ -2210,25 +2233,30 @@ class PertVIModule(BaseModuleClass):
     def _compute_orth_cp_precision(
         self, w_orth_whitened_det: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluates control log1p(CP10K) residual variance nu_cp_bar, Stage-1B precision H_cp, and score max J_cp_max."""
+        """Evaluates J0-consistent control log1p(CP10K) residual variance nu_cp_bar, Hessian H_cp, and J_cp_max."""
         wt_f32 = w_orth_whitened_det.detach().to(
             device=self.ctrl_cp_diag_res.device, dtype=torch.float32
         )
+        p0_f32 = self.generative_net.p_ctrl.detach().to(
+            device=wt_f32.device, dtype=torch.float32
+        )
+        j0_col = ((1e4 * p0_f32) / (1.0 + 1e4 * p0_f32)).unsqueeze(1)
+        wt_j0 = j0_col * wt_f32
         sig_p_sq = self.generative_net.sigma_prog.to(
             device=wt_f32.device, dtype=torch.float32
         ).pow(2).clamp(min=1e-4)
-        f_cp_proj = self.ctrl_cp_factor @ wt_f32
+        f_cp_proj = self.ctrl_cp_factor @ wt_j0
         nu_modes = torch.clamp(
             f_cp_proj.pow(2).sum(dim=0)
-            + (self.ctrl_cp_diag_res.unsqueeze(1) * wt_f32.pow(2)).sum(dim=0),
+            + (self.ctrl_cp_diag_res.unsqueeze(1) * wt_j0.pow(2)).sum(dim=0),
             min=1e-4,
         )
-        nu_bar = nu_modes.mean().clamp(min=1e-4)
-        h_val = (sig_p_sq / nu_bar).clamp(min=1e-4)
-        h_cp_modes = torch.full_like(nu_modes, float(h_val.item()))
+        wt_nrm2 = wt_j0.pow(2).sum(dim=0).clamp(min=1e-4)
+        nu_bar = (nu_modes / wt_nrm2).mean().clamp(min=1e-4)
+        h_cp_modes = ((sig_p_sq * wt_nrm2) / nu_bar).clamp(min=1e-4)
         j_cp_max = torch.maximum(
             (sig_p_sq / nu_bar.pow(2)) * nu_modes.max(),
-            h_val,
+            h_cp_modes.max(),
         )
         return nu_bar, h_cp_modes, j_cp_max
 
@@ -2291,29 +2319,37 @@ class PertVIModule(BaseModuleClass):
         d_obs_f = float(max(int(sig_m.sum().item()), 1))
         d_sub_f = min(d_obs_f, s_trt_f)
         mu_sub_f = d_sub_f / s_trt_f
+        g_eff_f = max(float(self.g_eff_ctrl_orth.item()), 1.0)
         sig_sub_f = math.sqrt(
             2.0
             * d_sub_f
             * max(s_trt_f - d_sub_f, 0.0)
             / ((s_trt_f ** 2) * (s_trt_f + 2.0))
+            + (mu_sub_f ** 2) * (2.0 / g_eff_f)
         )
         q_bar0 = min(mu_sub_f, 1.0) * mp_edge
         sig_q0 = torch.clamp(sig_sub_f * mp_edge, min=1e-4)
 
+        wt_nrm2 = ((self.nu_cp_bar.clamp(min=1e-4) * h_modes) / sig_p_sq).clamp(min=1e-4)
+        d_eff_w = (eta_now * wt_nrm2).sum().clamp(min=1e-4)
         n_eff_u = self.n_eff_train[uniq_trt_s].clamp(min=1.0)
         a_u = alpha_orth_table.detach()[uniq_trt_s]
         w_u = (n_u.unsqueeze(1) * h_modes.unsqueeze(0)).clamp(min=1e-8) * tau_old_u.unsqueeze(1)
         eta_amp_now = torch.sqrt(eta_now)
         f_u = (w_u / (1.0 + w_u)) * eta_amp_now.unsqueeze(0)
         a_mle_u = a_u / f_u.clamp(min=0.01)
-        q_mle_u = n_eff_u * sig_p_sq * a_mle_u[:, sig_m].pow(2).sum(dim=-1)
+        q_mle_u = (
+            n_eff_u
+            * sig_p_sq
+            * (wt_nrm2[sig_m].unsqueeze(0) * a_mle_u[:, sig_m].pow(2)).sum(dim=-1)
+        )
         p_act_u = torch.sigmoid(
             torch.clamp((q_mle_u - (q_bar0 + 2.0 * sig_q0)) / sig_q0, min=-30.0, max=30.0)
         )
         tau_cavi_u = torch.clamp(
             p_act_u
             * torch.clamp(q_mle_u - q_bar0, min=0.0)
-            / (n_eff_u * sig_p_sq * d_eff_f).clamp(min=1e-8)
+            / (n_eff_u * sig_p_sq * d_eff_w).clamp(min=1e-8)
             + c_orth / (n_u * h_mean).clamp(min=1e-8),
             min=1e-12,
         )
@@ -2327,18 +2363,29 @@ class PertVIModule(BaseModuleClass):
         tau_sq_buf: torch.Tensor,
         uniq_trt_s: torch.Tensor,
         v_blk_cell: torch.Tensor,
+        dim_reliability: Optional[torch.Tensor] = None,
     ) -> None:
         """Present-only CAVI E-step update strictly for s in unique(s_B) \\ S_ctrl."""
         if uniq_trt_s.numel() == 0:
             return
-        d_blk = float(theta_table.shape[1])
+        if dim_reliability is not None:
+            r_sq = (
+                dim_reliability.detach()
+                .to(device=theta_table.device, dtype=theta_table.dtype)
+                .clamp(min=0.0, max=1.0)
+                .pow(2)
+            )
+            d_blk = float(r_sq.sum().clamp(min=1.0).item())
+            sq_norm = (theta_table.detach()[uniq_trt_s].pow(2) * r_sq.unsqueeze(0)).sum(dim=-1)
+        else:
+            d_blk = float(theta_table.shape[1])
+            sq_norm = theta_table.detach()[uniq_trt_s].pow(2).sum(dim=-1)
         n_s = self.sample_counts_train[uniq_trt_s].clamp(min=1.0)
         nv = (n_s * v_blk_cell).clamp(min=1e-8)
         tau_old = tau_sq_buf[uniq_trt_s].clamp(min=1e-12)
 
         two_a0 = float(self.n_latent_orth) * self.eb_delta
         denom = max(d_blk + two_a0, 1.0)
-        sq_norm = theta_table.detach()[uniq_trt_s].pow(2).sum(dim=-1)
         post_var = d_blk / (nv + (1.0 / tau_old))
         prior_term = (d_blk * self.eb_c0) / nv
         tau_cavi = torch.clamp((sq_norm + post_var + prior_term) / denom, min=1e-12)
@@ -2409,7 +2456,11 @@ class PertVIModule(BaseModuleClass):
         sig_p_orth = self.generative_net.sigma_prog.to(
             device=w_orth_w.device, dtype=w_orth_w.dtype
         )
-        pred_orth_cp = F.linear(z_perp_s1b, sig_p_orth * w_orth_w)
+        p0_s1b = self.generative_net.p_ctrl.detach().to(
+            device=w_orth_w.device, dtype=w_orth_w.dtype
+        )
+        j0_s1b = ((1e4 * p0_s1b) / (1.0 + 1e4 * p0_s1b)).unsqueeze(1)
+        pred_orth_cp = F.linear(z_perp_s1b, sig_p_orth * (j0_s1b * w_orth_w))
         nu_cp_denom = (
             self.nu_cp_bar.detach().to(device=x_raw.device, dtype=x_raw.dtype).clamp(min=1e-4)
         )
@@ -2581,8 +2632,11 @@ class PertVIModule(BaseModuleClass):
         st_film = film_tr.state_film
         cyc_film = film_tr.cycle_film
 
+        eb_act_eb = st_film.eb_active_orth.detach().to(
+            device=st_film.alpha_orth_table.device, dtype=st_film.alpha_orth_table.dtype
+        )
         l_eb_orth = self._cavi_block_m_step(
-            st_film.alpha_orth_table,
+            st_film.alpha_orth_table * eb_act_eb.unsqueeze(0),
             self.eb_tau_orth_sq,
             s_idx,
             trt_cell_bool,
@@ -2826,6 +2880,13 @@ class PertVIModule(BaseModuleClass):
         else:
             l_pleio = x_raw.new_tensor(0.0)
 
+        if self.n_latent_orth > 0:
+            n_tot_tr = max(float(self.sample_counts_train.sum().item()), 1.0)
+            w_prior_scale = 0.5 * float(max(self.n_latent_orth, 1)) / n_tot_tr
+            l_w_orth = w_prior_scale * self.generative_net.get_denovo_weight().pow(2).sum()
+        else:
+            l_w_orth = x_raw.new_tensor(0.0)
+
         # Total scalar training objective (exact two-stage NB ELBO)
         nll_stage1_mean = nll_stage1_per_cell.mean()
         if self.n_latent_ood > 0:
@@ -2851,6 +2912,7 @@ class PertVIModule(BaseModuleClass):
             + l_indep
             + l_batch
             + l_pleio
+            + l_w_orth
         )
 
         # 8. Strictly end-of-loss() no_grad state updates (preserves train() == eval() everywhere)
@@ -3016,6 +3078,7 @@ class PertVIModule(BaseModuleClass):
                         st_film.u_act_reliability.mul_(0.95).add_(
                             0.05 * r_u_b.to(dtype=st_film.u_act_reliability.dtype)
                         )
+                        self.generative_net.u_act_reliability.copy_(st_film.u_act_reliability)
                         self.generative_net.s_ctrl_ema.mul_(1.0 - self.stencil_rho).add_(
                             self.stencil_rho * c_std
                         )
@@ -3035,8 +3098,17 @@ class PertVIModule(BaseModuleClass):
                         and int(self.inference_net.encoder_cycle.ema_go_initialized.item()) == 0
                         and n_ctrl_b >= 8
                     ):
+                        b_off_c = (
+                            self.inference_net.batch_cp10k_offset[
+                                b_idx_loss[ctrl_cell_bool].to(
+                                    self.inference_net.batch_cp10k_offset.device
+                                )
+                            ]
+                            if (self.use_batch and b_idx_loss is not None)
+                            else None
+                        )
                         self.inference_net.encoder_cycle.update_empirical_go_ema(
-                            x_raw[ctrl_cell_bool].detach(), initialize=True
+                            x_raw[ctrl_cell_bool].detach(), initialize=True, batch_offset=b_off_c
                         )
 
                 if bool(trt_cell_bool.any()):
@@ -3070,10 +3142,10 @@ class PertVIModule(BaseModuleClass):
 
                     self._cavi_orth_e_step_present(st_film.alpha_orth_table, uniq_trt)
                     self._cavi_block_e_step_present(
-                        st_film.alpha_act_table, self.eb_tau_act_sq, uniq_trt, v_act_t
+                        st_film.alpha_act_table, self.eb_tau_act_sq, uniq_trt, v_act_t, st_film.u_act_reliability
                     )
                     self._cavi_block_e_step_present(
-                        st_film.gamma_act_table, self.eb_tau_gamma_sq, uniq_trt, v_gam_t
+                        st_film.gamma_act_table, self.eb_tau_gamma_sq, uniq_trt, v_gam_t, st_film.u_act_reliability
                     )
                     self._cavi_block_e_step_present(
                         cyc_film.xi_cycle_table, self.eb_tau_cycle_sq, uniq_trt, v_cyc_t

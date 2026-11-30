@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pertvi"
-version = "0.5.6"
+version = "0.5.9"
 description = "PertVI: Causal-OT Disentangled Variational Inference for Single-Cell Perturbation Screens"
 dependencies = [
     "torch>=2.0",

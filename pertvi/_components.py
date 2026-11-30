@@ -222,16 +222,16 @@ class PathwayCycleEncoder(nn.Module):
         self.sig_res_gate_tau: float = 0.42
         self.register_buffer("ema_r_split", torch.tensor(0.85, dtype=torch.float32), persistent=True)
         self.register_buffer("ema_sig_res", torch.tensor(0.75, dtype=torch.float32), persistent=True)
-        self.register_buffer(
-            "ema_q05", torch.zeros(self.n_pathways, dtype=torch.float32), persistent=True
-        )
-        self.register_buffer(
-            "ema_q95", torch.ones(self.n_pathways, dtype=torch.float32), persistent=True
-        )
-        self.register_buffer(
-            "ema_c_piv", torch.tensor(0.35, dtype=torch.float32), persistent=True
-        )
+        self.register_buffer("ema_q05", torch.zeros(self.n_pathways, dtype=torch.float32), persistent=True)
+        self.register_buffer("ema_q95", torch.ones(self.n_pathways, dtype=torch.float32), persistent=True)
+        self.register_buffer("ema_c_piv", torch.tensor(0.35, dtype=torch.float32), persistent=True)
+        self.register_buffer("ema_tau_g0", torch.tensor(0.0, dtype=torch.float32), persistent=True)
+        self.register_buffer("ema_s_g0", torch.tensor(0.08, dtype=torch.float32), persistent=True)
         cyc_union = (self.pathway_mask.sum(dim=0) > 0).to(torch.float32)
+        self.register_buffer("ema_cyc_w", cyc_union / cyc_union.sum().clamp(min=1.0), persistent=True)
+        self.register_buffer("ema_u_span", torch.tensor([0.0, 1.0], dtype=torch.float32), persistent=True)
+        self.register_buffer("ema_core_mu", torch.zeros(2, dtype=torch.float32), persistent=True)
+        self.register_buffer("ema_core_whiten", torch.eye(2, dtype=torch.float32), persistent=True)
         m_bg_init = 1.0 - cyc_union
         if float(m_bg_init.sum().item()) < 1.0:
             m_bg_init = torch.ones_like(cyc_union)
@@ -239,12 +239,8 @@ class PathwayCycleEncoder(nn.Module):
         bg_share_init = (m_bg_init.sum() / float(max(self.n_input, 1))).clamp(min=0.10, max=1.0)
         self.register_buffer("m_bg_genes", m_bg_init, persistent=True)
         self.register_buffer("ema_bg_rate", bg_rate_init, persistent=True)
-        self.register_buffer(
-            "ema_bg_share", torch.tensor(float(bg_share_init.item()), dtype=torch.float32), persistent=True
-        )
-        self.register_buffer(
-            "ema_go_initialized", torch.tensor(0, dtype=torch.long), persistent=True
-        )
+        self.register_buffer("ema_bg_share", torch.tensor(float(bg_share_init.item()), dtype=torch.float32), persistent=True)
+        self.register_buffer("ema_go_initialized", torch.tensor(0, dtype=torch.long), persistent=True)
 
     def compute_robust_cp10k(self, x_nonneg: torch.Tensor) -> torch.Tensor:
         """Huber IRLS composition-bias-resistant CP10K (invariant to MYC/stress UMI surges)."""
@@ -283,7 +279,12 @@ class PathwayCycleEncoder(nn.Module):
         return M_half_a, M_half_b
 
     @torch.no_grad()
-    def update_empirical_go_ema(self, x_raw: torch.Tensor, initialize: bool = False) -> None:
+    def update_empirical_go_ema(
+        self,
+        x_raw: torch.Tensor,
+        initialize: bool = False,
+        batch_offset: Optional[torch.Tensor] = None,
+    ) -> None:
         """Updates persistent GO split-half reliability and quantile buffers (called ONLY in Stage B / loss())."""
         if x_raw.shape[0] < 8:
             return
@@ -294,23 +295,18 @@ class PathwayCycleEncoder(nn.Module):
         bg_m = self.m_bg_genes.to(device=x_nonneg.device, dtype=torch.float32)
         bg_sum_g = (x_nonneg * bg_m.unsqueeze(0)).sum(dim=0) + 1e-4 * bg_m
         bg_rate_b = bg_sum_g / bg_sum_g.sum().clamp(min=1e-8)
-        bg_share_b = (
-            (x_nonneg * bg_m.unsqueeze(0)).sum() / x_nonneg.sum().clamp(min=1.0)
-        ).clamp(min=0.10, max=1.0)
+        bg_share_b = ((x_nonneg * bg_m.unsqueeze(0)).sum() / x_nonneg.sum().clamp(min=1.0)).clamp(min=0.10, max=1.0)
+        for buf, val in [(self.ema_bg_rate, bg_rate_b), (self.ema_bg_share, bg_share_b)]:
+            buf.copy_(val.to(buf.device)) if do_init else buf.mul_(0.95).add_(0.05 * val.to(buf.device))
         if do_init:
-            self.ema_bg_rate.copy_(bg_rate_b.to(self.ema_bg_rate.device))
-            self.ema_bg_share.copy_(bg_share_b.to(self.ema_bg_share.device))
             self.ema_go_initialized.fill_(1)
-        else:
-            self.ema_bg_rate.mul_(0.95).add_(0.05 * bg_rate_b.to(self.ema_bg_rate.device))
-            self.ema_bg_share.mul_(0.95).add_(0.05 * bg_share_b.to(self.ema_bg_share.device))
 
         x_cp10k = self.compute_robust_cp10k(x_nonneg)
+        if batch_offset is not None:
+            x_cp10k = x_cp10k - batch_offset.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
 
         M = self.pathway_mask.to(device=x_cp10k.device, dtype=torch.float32)
-        denom = M.sum(dim=1, keepdim=True).clamp(min=1.0).t()
-        s_f = torch.matmul(x_cp10k, M.t()) / denom
-
+        s_f = torch.matmul(x_cp10k, M.t()) / M.sum(dim=1, keepdim=True).clamp(min=1.0).t()
         M_a = self.pathway_mask_half_a.to(device=x_cp10k.device, dtype=torch.float32)
         M_b = self.pathway_mask_half_b.to(device=x_cp10k.device, dtype=torch.float32)
         s_a = torch.matmul(x_cp10k, M_a.t()) / M_a.sum(dim=1, keepdim=True).clamp(min=1.0).t()
@@ -319,17 +315,9 @@ class PathwayCycleEncoder(nn.Module):
         ll = torch.log(tot_counts)
         ll_z = (ll - ll.mean()) / (ll.std(unbiased=False) + 1e-6)
         B_lib = torch.cat([torch.ones_like(ll_z), ll_z, ll_z.pow(2)], dim=1)
-        gram = torch.matmul(B_lib.t(), B_lib) + 1e-4 * torch.eye(
-            3, device=B_lib.device, dtype=torch.float32
-        )
-
-        def _res_quad(Y: torch.Tensor) -> torch.Tensor:
-            coef = torch.linalg.solve(gram, torch.matmul(B_lib.t(), Y))
-            return Y - torch.matmul(B_lib, coef)
-
-        r_a = _res_quad(s_a)
-        r_b = _res_quad(s_b)
-        r_f = _res_quad(s_f)
+        gram = torch.matmul(B_lib.t(), B_lib) + 1e-4 * torch.eye(3, device=B_lib.device, dtype=torch.float32)
+        _res_quad = lambda Y: Y - torch.matmul(B_lib, torch.linalg.solve(gram, torch.matmul(B_lib.t(), Y)))
+        r_a, r_b, r_f = _res_quad(s_a), _res_quad(s_b), _res_quad(s_f)
 
         r_ac = r_a - r_a.mean(dim=0, keepdim=True)
         r_bc = r_b - r_b.mean(dim=0, keepdim=True)
@@ -358,65 +346,130 @@ class PathwayCycleEncoder(nn.Module):
             + 1e-10
         )
 
-        q05_b = torch.quantile(s_f, 0.05, dim=0)
-        q95_b = torch.quantile(s_f, 0.95, dim=0)
-        raw_sp_b = torch.clamp(q95_b - q05_b, min=0.05)
-        d_max_b = torch.clamp(raw_sp_b.max(), min=0.75)
-        span_b = torch.clamp(raw_sp_b, min=0.85 * d_max_b)
-        a_b = (s_f - q05_b.unsqueeze(0)) / span_b.unsqueeze(0)
-        load_b = 0.5 * (a_b[:, :k_half].mean(dim=-1) + a_b[:, k_half:].mean(dim=-1))
-        q15_l = torch.quantile(load_b, 0.15)
-        q85_l = torch.quantile(load_b, 0.85)
-        c_piv_b = q15_l + 0.35 * torch.clamp(q85_l - q15_l, min=0.20)
+        q05_b, q95_b = torch.quantile(s_f, 0.05, dim=0), torch.quantile(s_f, 0.95, dim=0)
+        _, load_b_col, _, rho_pw_col, both_h_b = self._pathway_load_diff_rho(s_f, q05_b, q95_b)
+        load_b, rho_pw = load_b_col.squeeze(-1), rho_pw_col.squeeze(-1)
+        t_pw, f_pw, lo_i, val_i, hi_i = self._kde_valley_scan(rho_pw, 0.08, 0.04, 65)
+        f_lo, f_hi, f_val = float(f_pw[lo_i].item()), float(f_pw[hi_i].item()), float(f_pw[val_i].item())
+        has_valley = both_h_b and (lo_i < val_i < hi_i) and (f_lo >= 0.25 * f_hi) and (f_hi >= 0.04 * f_lo) and (f_val <= 0.88 * min(f_lo, f_hi))
 
-        if do_init:
-            self.ema_r_split.copy_(r_split_b.to(self.ema_r_split.device))
-            self.ema_sig_res.copy_(sig_res_b.to(self.ema_sig_res.device))
-            self.ema_q05.copy_(q05_b.to(self.ema_q05.device))
-            self.ema_q95.copy_(q95_b.to(self.ema_q95.device))
-            self.ema_c_piv.copy_(c_piv_b.to(self.ema_c_piv.device))
-            self.ema_go_initialized.fill_(1)
+        m_u = (M.sum(dim=0) > 0).to(dtype=torch.float32)
+        vg = x_cp10k.var(dim=0, unbiased=False) * m_u
+        w_u_b = (vg + 1e-5 * m_u) / (vg + 1e-5 * m_u).sum().clamp(min=1e-6)
+        s_u = torch.matmul(x_cp10k, w_u_b)
+        q05_u = torch.quantile(s_u, 0.05)
+        sp_u = torch.clamp(torch.quantile(s_u, 0.95) - q05_u, min=0.25)
+        rho_u_b = (s_u - q05_u) / sp_u
+        s_g0_b = torch.clamp(0.014 * torch.clamp(torch.quantile(rho_u_b, 0.90), min=0.25), min=0.010)
+        if has_valley:
+            t_u, f_u, lo_u, _, hi_u = self._kde_valley_scan(rho_u_b, 0.065, 0.035, 129)
+            sl_t, sl_f = (t_u[lo_u : hi_u + 1], f_u[lo_u : hi_u + 1]) if lo_u < hi_u else (t_pw[val_i : val_i + 1], f_pw[val_i : val_i + 1])
+            w_sm = torch.softmax(-(sl_f - sl_f.min()) / (0.05 * sl_f.min().clamp(min=1e-4)), dim=0)
+            tau_g0_b = (w_sm * sl_t).sum() - 4.65 * s_g0_b
         else:
-            self.ema_r_split.mul_(0.95).add_(0.05 * r_split_b.to(self.ema_r_split.device))
-            self.ema_sig_res.mul_(0.95).add_(0.05 * sig_res_b.to(self.ema_sig_res.device))
-            self.ema_q05.mul_(0.95).add_(0.05 * q05_b.to(self.ema_q05.device))
-            self.ema_q95.mul_(0.95).add_(0.05 * q95_b.to(self.ema_q95.device))
-            self.ema_c_piv.mul_(0.95).add_(0.05 * c_piv_b.to(self.ema_c_piv.device))
+            tau_g0_b = rho_u_b.new_tensor(-10.0)
+        cyc_sel = rho_u_b > tau_g0_b
+        load_pool = load_b[cyc_sel] if int(cyc_sel.sum().item()) >= 16 else load_b
+        c_piv_b = 0.5 * (torch.quantile(load_pool, 0.15) + torch.quantile(load_pool, 0.85))
+        c_raw = self._split_half_contrast_2d(s_a - s_b)
+        g0_pool = c_raw[~cyc_sel] if int((~cyc_sel).sum().item()) >= 16 else c_raw
+        c_mu_b = g0_pool.mean(dim=0)
+        gc = (g0_pool - c_mu_b).to(torch.float64)
+        ev_c, vec_c = torch.linalg.eigh(torch.matmul(gc.t(), gc) / float(max(gc.shape[0], 1)) + 1e-4 * torch.eye(2, device=gc.device, dtype=torch.float64))
+        c_wh_b = torch.matmul(vec_c * ev_c.clamp(min=1e-4).rsqrt().unsqueeze(0), vec_c.t()).to(torch.float32)
+
+        base_pairs = [(self.ema_r_split, r_split_b), (self.ema_sig_res, sig_res_b), (self.ema_q05, q05_b), (self.ema_q95, q95_b)]
+        g0_pairs = [(self.ema_c_piv, c_piv_b), (self.ema_tau_g0, tau_g0_b), (self.ema_s_g0, s_g0_b), (self.ema_cyc_w, w_u_b), (self.ema_u_span, torch.stack([q05_u, sp_u])), (self.ema_core_mu, c_mu_b), (self.ema_core_whiten, c_wh_b)]
+        for buf, val in (base_pairs + g0_pairs if do_init else base_pairs + (g0_pairs if x_raw.shape[0] >= 128 else [])):
+            v_dev = val.to(buf.device)
+            buf.copy_(v_dev) if do_init else buf.mul_(0.95).add_(0.05 * v_dev)
+        if do_init:
+            self.ema_go_initialized.fill_(1)
+
+    @staticmethod
+    def _kde_valley_scan(rho: torch.Tensor, bw_fac: float, bw_min: float, n_pts: int) -> Tuple[torch.Tensor, torch.Tensor, int, int, int]:
+        q90 = torch.clamp(torch.quantile(rho, 0.90), min=0.25)
+        t = torch.linspace(0.04, 0.88, n_pts, device=rho.device, dtype=rho.dtype) * q90
+        f = torch.exp(-0.5 * ((rho.unsqueeze(1) - t.unsqueeze(0)) / torch.clamp(bw_fac * q90, min=bw_min)).pow(2)).mean(dim=0)
+        lo_i = int(torch.where(t <= 0.38 * q90, f, f.new_full(f.shape, -1.0)).argmax().item())
+        hi_i = int(torch.where(t >= 0.50 * q90, f, f.new_full(f.shape, -1.0)).argmax().item())
+        val_i = lo_i + int(f[lo_i : hi_i + 1].argmin().item()) if lo_i < hi_i else lo_i
+        return t, f, lo_i, val_i, hi_i
+
+    @staticmethod
+    def _split_half_contrast_2d(d_ab: torch.Tensor) -> torch.Tensor:
+        if d_ab.shape[1] < 3:
+            return d_ab.new_zeros((d_ab.shape[0], 2))
+        k3 = max(d_ab.shape[1] // 3, 1)
+        c1 = d_ab[:, 0::2].sum(dim=-1) - d_ab[:, 1::2].sum(dim=-1)
+        c2 = d_ab[:, :k3].sum(dim=-1) + d_ab[:, -k3:].sum(dim=-1) - 2.0 * d_ab[:, k3 : 2 * k3].sum(dim=-1)
+        return torch.stack([c1, c2], dim=-1)
+
+    def _g0_gate_and_disk(
+        self, x_cp10k: torch.Tensor, g_gate: torch.Tensor, both_h: bool
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if not (both_h and int(self.ema_go_initialized.item()) > 0):
+            return x_cp10k.new_ones((x_cp10k.shape[0], 1)), x_cp10k.new_zeros((x_cp10k.shape[0], 2))
+        w_u = self.ema_cyc_w.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
+        u_sp = self.ema_u_span.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
+        rho_u = ((torch.matmul(x_cp10k, w_u) - u_sp[0]) / u_sp[1].clamp(min=0.25)).unsqueeze(-1)
+        tau_g0 = self.ema_tau_g0.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
+        s_g0 = self.ema_s_g0.to(device=x_cp10k.device, dtype=x_cp10k.dtype).clamp(min=0.010)
+        g_act = torch.sigmoid((rho_u - tau_g0) / s_g0)
+        M_a = self.pathway_mask_half_a.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
+        M_b = self.pathway_mask_half_b.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
+        s_a = torch.matmul(x_cp10k, M_a.t()) / M_a.sum(dim=1, keepdim=True).clamp(min=1.0).t()
+        s_b = torch.matmul(x_cp10k, M_b.t()) / M_b.sum(dim=1, keepdim=True).clamp(min=1.0).t()
+        z_core = torch.matmul(
+            self._split_half_contrast_2d(s_a - s_b) - self.ema_core_mu.to(device=x_cp10k.device, dtype=x_cp10k.dtype),
+            self.ema_core_whiten.to(device=x_cp10k.device, dtype=x_cp10k.dtype),
+        )
+        r_z = torch.sqrt(z_core.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+        c_disk = (0.085 * g_gate * (1.0 - g_act.pow(2)) * torch.tanh(r_z / math.sqrt(2.0))) * (z_core / r_z)
+        return g_act, c_disk
+
+    def _pathway_load_diff_rho(
+        self, s_f: torch.Tensor, q05: torch.Tensor, q95: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        act_p = (self.pathway_mask.sum(dim=1) > 0.5).to(device=s_f.device)
+        kh = max(self.n_pathways // 2, 1)
+        m_end = -1 if (self.n_pathways >= 6 and bool(act_p[kh:-1].any())) else None
+        both_h = bool(act_p[:kh].any()) and bool(act_p[kh:m_end].any())
+        raw_sp = torch.clamp(q95 - q05, min=0.05)
+        d_max = torch.clamp(raw_sp[act_p].max() if bool(act_p.any()) else raw_sp.max(), min=0.75)
+        span = torch.clamp(raw_sp, min=0.85 * d_max)
+        a = (s_f - q05.unsqueeze(0)) / span.unsqueeze(0)
+        if both_h:
+            a_s = a[:, :kh][:, act_p[:kh]].mean(dim=-1, keepdim=True)
+            a_m = a[:, kh:m_end][:, act_p[kh:m_end]].mean(dim=-1, keepdim=True)
+        else:
+            a_s = a[:, :kh].mean(dim=-1, keepdim=True)
+            a_m = a[:, kh:].mean(dim=-1, keepdim=True)
+        load = 0.5 * (a_s + a_m)
+        diff_ms = a_m - a_s
+        rho_cyc = 0.5 * (a_s + a_m + torch.sqrt(diff_ms.pow(2) + 1e-3))
+        return a, load, diff_ms, rho_cyc, both_h
 
     def compute_empirical_go_targets(
         self, x_cp10k: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pure-functional evaluation of GO pathway coordinates & dilution-invariant annular ribbon."""
+        """Pure-functional evaluation of GO pathway coordinates & quiescent-origin annular ribbon."""
         M = self.pathway_mask.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
-        denom = M.sum(dim=1, keepdim=True).clamp(min=1.0).t()
-        s_full = torch.matmul(x_cp10k, M.t()) / denom
-
+        s_full = torch.matmul(x_cp10k, M.t()) / M.sum(dim=1, keepdim=True).clamp(min=1.0).t()
         r_sp = self.ema_r_split.to(device=s_full.device, dtype=s_full.dtype)
         s_rs = self.ema_sig_res.to(device=s_full.device, dtype=s_full.dtype)
         gamma_gate = (r_sp.pow(4) / (r_sp.pow(4) + (self.split_r_gate_tau ** 4))) * (
             s_rs.pow(4) / (s_rs.pow(4) + (self.sig_res_gate_tau ** 4))
         )
-
-        q05 = self.ema_q05.to(device=s_full.device, dtype=s_full.dtype).unsqueeze(0)
-        q95 = self.ema_q95.to(device=s_full.device, dtype=s_full.dtype).unsqueeze(0)
+        q05 = self.ema_q05.to(device=s_full.device, dtype=s_full.dtype)
+        q95 = self.ema_q95.to(device=s_full.device, dtype=s_full.dtype)
         c_piv = self.ema_c_piv.to(device=s_full.device, dtype=s_full.dtype)
-        raw_span = torch.clamp(q95 - q05, min=0.05)
-        d_max = torch.clamp(raw_span.max(), min=0.75)
-        span = torch.clamp(raw_span, min=0.85 * d_max)
-        a = (s_full - q05) / span
-
-        k_half = max(self.n_pathways // 2, 1)
-        a_s = a[:, :k_half].mean(dim=-1, keepdim=True)
-        a_m = a[:, k_half:].mean(dim=-1, keepdim=True)
-        load = 0.5 * (a_s + a_m)
-        diff_ms = a_m - a_s
-        u_x = 1.60 * (load - c_piv)
-        u_y = diff_ms
-        p2 = torch.cat([u_x, u_y], dim=-1)
-        r0_eff_sq = 1e-4 + 1.0 * ((1.0 - gamma_gate).pow(4))
-        rho_u = torch.sqrt(p2.pow(2).sum(dim=-1, keepdim=True) + r0_eff_sq)
-        r_tgt = gamma_gate * (0.68 + 0.22 * torch.tanh(rho_u / 0.35))
-        u_ribbon_2d = r_tgt * (p2 / rho_u)
+        a, load, diff_ms, _, both_h = self._pathway_load_diff_rho(s_full, q05, q95)
+        g_act, c_disk = self._g0_gate_and_disk(x_cp10k, gamma_gate, both_h)
+        g_ring = gamma_gate * g_act.pow(2)
+        p2 = torch.cat([1.60 * (load - c_piv), diff_ms], dim=-1)
+        rho_p = torch.sqrt(p2.pow(2).sum(dim=-1, keepdim=True) + 1e-4)
+        u_ribbon_2d = (g_ring * (0.78 + 0.16 * torch.tanh(rho_p / 0.35))) * (p2 / rho_p) + c_disk
         emp_go_6d = gamma_gate * (a - 0.5)
         return emp_go_6d, u_ribbon_2d, gamma_gate
 
@@ -432,42 +485,32 @@ class PathwayCycleEncoder(nn.Module):
         h_path = h_flat.view(x_cp10k_cyc.shape[0], self.n_pathways, self.n_hidden_per_pathway)
         h_path = self.pathway_act(self.pathway_norm(h_path))
 
-        u_cycle_go_enc = (h_path * self.pathway_score_weight.unsqueeze(0)).sum(
-            dim=-1
-        ) + self.pathway_score_bias.unsqueeze(0)
+        u_cycle_go_enc = (h_path * self.pathway_score_weight.unsqueeze(0)).sum(dim=-1) + self.pathway_score_bias.unsqueeze(0)
 
         if self.direct_pathway_latent:
-            q_m = (h_path * self.direct_mean_weight.unsqueeze(0)).sum(
-                dim=-1
-            ) + self.direct_mean_bias.unsqueeze(0)
-            lv = (h_path * self.direct_var_weight.unsqueeze(0)).sum(
-                dim=-1
-            ) + self.direct_var_bias.unsqueeze(0)
+            q_m = (h_path * self.direct_mean_weight.unsqueeze(0)).sum(dim=-1) + self.direct_mean_bias.unsqueeze(0)
+            lv = (h_path * self.direct_var_weight.unsqueeze(0)).sum(dim=-1) + self.direct_var_bias.unsqueeze(0)
             q_v = F.softplus(lv) + self.var_eps
         else:
             h_loop = self.loop_fc(h_path.reshape(x_cp10k_cyc.shape[0], -1))
             raw_m = self.mean_encoder(h_loop)
-            lv = self.var_encoder(h_loop)
-            q_v = F.softplus(lv) + self.var_eps
+            q_v = F.softplus(self.var_encoder(h_loop)) + self.var_eps
             if self.n_output == 3:
                 if emp_ribbon_2d is None or cycle_rel_gate is None:
-                    _, emp_ribbon_2d, cycle_rel_gate = self.compute_empirical_go_targets(
-                        x_cp10k_cyc
-                    )
-                g_gate = torch.clamp(
-                    cycle_rel_gate.to(device=raw_m.device, dtype=raw_m.dtype), min=0.0, max=1.0
-                )
-                rib_xy = emp_ribbon_2d.to(device=raw_m.device, dtype=raw_m.dtype)
-                # Reverse-triangle-inequality smooth annular map: ||g_gate*rib_xy|| >= 0.68*g_gate^2 >
-                # ||0.32*g_gate*tanh(raw_xy)|| <= 0.453*g_gate for active rings, while suppressing rib_xy under null.
-                w_xy = (g_gate * rib_xy) + (0.32 * g_gate) * torch.tanh(raw_m[:, :2])
-                rho_w = torch.sqrt(
-                    w_xy.pow(2).sum(dim=-1, keepdim=True) + 1e-4 + ((1.0 - g_gate).pow(4))
-                )
+                    _, emp_ribbon_2d, cycle_rel_gate = self.compute_empirical_go_targets(x_cp10k_cyc)
+                g_gate = torch.clamp(cycle_rel_gate.to(device=raw_m.device, dtype=raw_m.dtype), min=0.0, max=1.0)
+                act_p = self.pathway_mask.sum(dim=1) > 0.5
+                kh = max(self.n_pathways // 2, 1)
+                both_h = bool(act_p[:kh].any()) and bool(act_p[kh:].any())
+                g_act, c_disk = self._g0_gate_and_disk(x_cp10k_cyc, g_gate, both_h)
+                g_ring = g_gate * g_act.pow(2)
+                rib_ring = emp_ribbon_2d.to(device=raw_m.device, dtype=raw_m.dtype) - c_disk
+                w_dir = rib_ring + (0.30 * g_ring) * torch.tanh(raw_m[:, :2])
+                u_w = w_dir / torch.sqrt(w_dir.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
                 raw_rad = torch.sqrt(raw_m[:, :2].pow(2).sum(dim=-1, keepdim=True) + 1e-6)
-                r_ann = g_gate * (0.58 + 0.38 * torch.sigmoid(raw_rad - 0.5))
-                q_m_xy = r_ann * (w_xy / rho_w)
-                q_m_z = (0.03 * g_gate) * torch.tanh(raw_m[:, 2:3])
+                r_ann = g_ring * (0.76 + 0.20 * torch.sigmoid(raw_rad - 0.5))
+                q_m_xy = r_ann * u_w + c_disk.detach()
+                q_m_z = (0.03 * g_ring) * torch.tanh(raw_m[:, 2:3])
                 q_m = torch.cat([q_m_xy, q_m_z], dim=-1)
             else:
                 q_m = raw_m
@@ -501,7 +544,14 @@ class StandardCycleEncoder(nn.Module):
         self, x_cp10k_cyc: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         h = self.net(x_cp10k_cyc)
-        q_m = self.mean_encoder(h)
+        raw_m = self.mean_encoder(h)
+        if raw_m.shape[-1] == 3:
+            xy = raw_m[:, :2]
+            q_m_xy = 2.0 * xy / torch.sqrt(4.0 + xy.pow(2).sum(dim=-1, keepdim=True))
+            q_m_z = 0.03 * torch.tanh(raw_m[:, 2:3])
+            q_m = torch.cat([q_m_xy, q_m_z], dim=-1)
+        else:
+            q_m = raw_m
         q_v = F.softplus(self.var_encoder(h)) + self.var_eps
         u_sample = q_m + torch.sqrt(q_v) * torch.randn_like(q_m) if self.training else q_m
         return q_m, q_v, u_sample, None
@@ -652,9 +702,8 @@ class StatePerturbationResponseEncoder(nn.Module):
         self.register_buffer(
             "u_act_center", torch.zeros(self.n_latent_act, dtype=torch.float32), persistent=True
         )
-        self.register_buffer(
-            "u_act_reliability", torch.ones(self.n_latent_act, dtype=torch.float32), persistent=True
-        )
+        self.register_buffer("u_act_reliability", torch.ones(self.n_latent_act, dtype=torch.float32), persistent=True)
+        self.register_buffer("eb_active_orth", torch.ones(self.n_latent_orth, dtype=torch.float32), persistent=True)
 
         self.alpha_orth_table = nn.Parameter(torch.zeros(self.n_samples, self.n_latent_orth))
         self.alpha_act_table = nn.Parameter(torch.zeros(self.n_samples, self.n_latent_act))
@@ -688,12 +737,13 @@ class StatePerturbationResponseEncoder(nn.Module):
         alpha_act = r_u * self.alpha_act_table[sample_idx].to(dtype=u_act.dtype)
         z_act = torch.exp(m_trt * gamma_safe) * u_act + m_trt * alpha_act
 
-        alpha_orth = self.alpha_orth_table[sample_idx].to(dtype=u_act.dtype)
+        m_eb = self.eb_active_orth.detach().to(device=u_act.device, dtype=u_act.dtype).unsqueeze(0)
+        alpha_orth = m_eb * self.alpha_orth_table[sample_idx].to(dtype=u_act.dtype)
         u_fac = self.gamma_orth_u[sample_idx].to(dtype=u_act.dtype)
         v_fac = self.gamma_orth_v[sample_idx].to(dtype=u_act.dtype)
         u_cent = u_act.detach() - self.u_act_center.detach().clone().to(device=u_act.device, dtype=u_act.dtype).unsqueeze(0)
         v_proj = torch.einsum("bdr,bd->br", v_fac, u_cent)
-        cross_orth = torch.einsum("bpr,br->bp", u_fac, v_proj)
+        cross_orth = m_eb * torch.einsum("bpr,br->bp", u_fac, v_proj)
         delta_z_orth = m_trt * (alpha_orth + cross_orth)
 
         z_state = torch.cat([z_act, delta_z_orth], dim=-1)
@@ -737,6 +787,7 @@ class SplitCausalFiLMTransition(nn.Module):
         self.register_buffer("sample_counts", cnts, persistent=True)
         # Inert diagnostic progress tracker (NEVER consulted by any forward or latent method)
         self.register_buffer("_train_prog", torch.tensor(0.0, dtype=torch.float32), persistent=True)
+        self._epoch0_step0 = False
 
         self.cycle_film = CyclePerturbationResponseEncoder(
             n_samples=self.n_samples,
@@ -755,6 +806,7 @@ class SplitCausalFiLMTransition(nn.Module):
         self, prog: float, train_progress: Optional[float] = None
     ) -> None:
         val = float(train_progress if train_progress is not None else prog)
+        self._epoch0_step0 = val == 0.0
         self._train_prog.fill_(max(0.0, min(1.0, val)))
 
     def normalize_state_eval(self, u_state: torch.Tensor) -> torch.Tensor:
@@ -1225,7 +1277,10 @@ class BifurcatedDecoder(nn.Module):
             * 0.02
             * m_state.unsqueeze(1)
         )
-        self.W_raw = nn.Parameter(w_init)
+        self.W_raw = nn.Parameter(w_init, requires_grad=False)
+        self.W_denovo = nn.Parameter(
+            torch.zeros((self.n_genes, self.n_latent_orth), dtype=torch.float32)
+        )
         n_pleio_dim = 4 if self.n_latent_cycle == 3 else max(self.n_latent_cycle, 1)
         self.W_cyc_pleio_raw = nn.Parameter(
             torch.zeros((self.n_genes, n_pleio_dim), dtype=torch.float32)
@@ -1295,7 +1350,7 @@ class BifurcatedDecoder(nn.Module):
         p_init = torch.full((self.n_genes,), 1.0 / float(self.n_genes), dtype=torch.float32)
         p_st_num = m_state * p_init
         p_st_tilde = p_st_num / p_st_num.sum().clamp(min=1e-12)
-        rate_init_64 = p_init.to(torch.float64) + 1e-4
+        rate_init_64 = p_init.to(torch.float64) + 1e-2
         gf_sqrt_init = m_state.to(torch.float64) * torch.sqrt(rate_init_64)
         gf_pinv_sqrt_init = m_state.to(torch.float64) / torch.sqrt(rate_init_64)
         ood_rate_init_64 = p_init.to(torch.float64) + 0.10
@@ -1317,6 +1372,7 @@ class BifurcatedDecoder(nn.Module):
         self.register_buffer("q_ctrl_ood", torch.zeros((self.n_genes, 32), dtype=torch.float64), persistent=True)
         self.register_buffer("u_ctrl_ema", torch.zeros(self.n_latent_act, dtype=torch.float32), persistent=True)
         self.register_buffer("s_ctrl_ema", torch.ones(self.n_latent_act, dtype=torch.float32), persistent=True)
+        self.register_buffer("u_act_reliability", torch.ones(self.n_latent_act, dtype=torch.float32), persistent=True)
         self.register_buffer("sigma_prog", torch.tensor(1.0, dtype=torch.float32), persistent=True)
         self.register_buffer("b_ctrl_bbp_excl", torch.zeros((self.n_genes, self.n_latent_act + 2), dtype=torch.float64), persistent=True)
         self.register_buffer("n_ctrl_bbp_excl", torch.tensor(0, dtype=torch.long), persistent=True)
@@ -1418,7 +1474,12 @@ class BifurcatedDecoder(nn.Module):
 
         masked_w = self.cycle_head.weight * cyc_mask_1d.unsqueeze(1)
         masked_b = self.cycle_head.bias * cyc_mask_1d
-        return F.linear(z_cycle, masked_w, masked_b), None
+        z_eff = (
+            torch.cat([z_cycle[:, :2], torch.zeros_like(z_cycle[:, 2:3])], dim=-1)
+            if z_cycle.shape[-1] == 3
+            else z_cycle
+        )
+        return F.linear(z_eff, masked_w, masked_b), None
 
     @staticmethod
     def _orth_cols_64(mat: torch.Tensor, rtol: float = 1e-8) -> torch.Tensor:
@@ -1490,9 +1551,15 @@ class BifurcatedDecoder(nn.Module):
         self, z_act: torch.Tensor, return_hidden: bool = False
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         h_hid = self.act_hidden(z_act)
-        r_supp = self.r_ctrl_support.to(device=h_hid.device, dtype=h_hid.dtype).unsqueeze(0)
-        h_raw = r_supp * self.main_head(h_hid)
-        h_act_raw = self._center_state_logits(h_raw)
+        dev, dt = h_hid.device, h_hid.dtype
+        m_st = self.m_state.to(device=dev, dtype=dt).unsqueeze(0)
+        m_supp = m_st * self.r_ctrl_support.to(device=dev, dtype=dt).unsqueeze(0)
+        p_st = self.p_state_tilde.to(device=dev, dtype=dt).unsqueeze(0)
+        p_supp = (m_supp * p_st) / (m_supp * p_st).sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        m_out = self.main_head(h_hid)
+        dh_supp = m_supp * (m_out - (m_out * p_supp).sum(dim=-1, keepdim=True))
+        eta_0 = self.eta_ctrl_0.to(device=dev, dtype=dt).unsqueeze(0)
+        h_act_raw = m_st * (eta_0 + dh_supp)
         if return_hidden:
             return h_act_raw, h_hid
         return h_act_raw
@@ -1538,29 +1605,62 @@ class BifurcatedDecoder(nn.Module):
         j_sec_override: Optional[torch.Tensor] = None,
         return_whitened: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
-        """Computes W_orth in St_{G_F}(D_perp, G) via float64 masked-orthogonal QR + SafeSymInvSqrt."""
+        """Computes W_orth in St_{G_F}(D_perp, G) via active-rank Q_act + float64 ordered QR."""
+        m_st_64 = self.m_state.to(torch.float64).unsqueeze(1)
+        r_supp_64 = self.r_ctrl_support.to(torch.float64).unsqueeze(1)
+        m_supp_64 = m_st_64 * r_supp_64
+        q0 = self.q0_state
+        n_bbp = int(max(0, min(int(self.n_ctrl_bbp_excl.item()), int(self.b_ctrl_bbp_excl.shape[1]))))
         with torch.no_grad():
+            b_ex = (
+                m_supp_64 * self._orth_cols_64(m_supp_64 * torch.cat([q0, self.b_ctrl_bbp_excl[:, :n_bbp]], dim=1))
+                if n_bbp > 0 else m_supp_64 * q0
+            )
             j_sec_64 = (
                 self.compute_secant_jacobian().to(torch.float64)
                 if j_sec_override is None
                 else j_sec_override.detach().to(device=self.W_raw.device, dtype=torch.float64)
             )
-            m_st_64 = self.m_state.to(torch.float64).unsqueeze(1)
-            q0 = self.q0_state
-            j_in = self.gf_sqrt.unsqueeze(1) * j_sec_64 + 1e-12 * self.E_guard_state
-            j_safe = m_st_64 * (j_in - q0 @ (q0.transpose(0, 1) @ j_in))
-            q_act_raw, _ = torch.linalg.qr(j_safe, mode="reduced")
-            q_act_tilde = m_st_64 * q_act_raw
+            r_u_64 = (
+                self.u_act_reliability.detach()
+                .to(device=j_sec_64.device, dtype=torch.float64)
+                .clamp(min=0.0, max=1.0)
+                .unsqueeze(0)
+            )
+            j_in = self.gf_sqrt.unsqueeze(1) * (r_supp_64 * (j_sec_64 * r_u_64))
+            j_safe = m_supp_64 * (j_in - b_ex @ (b_ex.transpose(0, 1) @ j_in))
+            u_j, s_j, _ = torch.linalg.svd(j_safe, full_matrices=False)
+            if s_j.numel() > 0 and float(s_j[0].item()) > 1e-6:
+                keep_j = (s_j > (0.05 * s_j[0])) & (s_j > 1e-6)
+                q_act_tilde = m_supp_64 * u_j[:, keep_j]
+            else:
+                q_act_tilde = m_supp_64[:, :0]
 
-        m_st_64 = self.m_state.to(torch.float64).unsqueeze(1)
-        q0 = self.q0_state
-        w0 = self.gf_sqrt.unsqueeze(1) * self.W_raw.to(torch.float64)
-        w1 = w0 - q0 @ (q0.transpose(0, 1) @ w0)
-        w2 = w1 - q_act_tilde @ (q_act_tilde.transpose(0, 1) @ w1)
-        w_perp = m_st_64 * w2
-        gram = w_perp.transpose(0, 1) @ w_perp
-        w_orth_whitened = w_perp @ SafeSymInvSqrt.apply(gram, 1e-12)
-        w_orth = (self.gf_pinv_sqrt.unsqueeze(1) * w_orth_whitened).to(self.W_raw.dtype)
+        w0 = m_supp_64 * (self.gf_sqrt.unsqueeze(1) * self.W_raw.to(torch.float64))
+        w1 = w0 - b_ex @ (b_ex.transpose(0, 1) @ w0)
+        w2 = (
+            w1 - q_act_tilde @ (q_act_tilde.transpose(0, 1) @ w1)
+            if q_act_tilde.shape[1] > 0
+            else w1
+        )
+        w_perp = m_supp_64 * w2
+        col_nrm = torch.linalg.vector_norm(w_perp.detach(), dim=0, keepdim=True)
+        if bool((col_nrm < 1e-10).any()) and w_perp.shape[1] > 0:
+            with torch.no_grad():
+                gen_g = torch.Generator(device="cpu")
+                gen_g.manual_seed(20260507)
+                z_g = torch.randn(
+                    (self.n_genes, w_perp.shape[1]), generator=gen_g, dtype=torch.float64
+                ).to(w_perp.device)
+                z_g = m_supp_64 * (z_g - b_ex @ (b_ex.transpose(0, 1) @ z_g))
+                if q_act_tilde.shape[1] > 0:
+                    z_g = m_supp_64 * (z_g - q_act_tilde @ (q_act_tilde.transpose(0, 1) @ z_g))
+                guard_add = 1e-10 * z_g * (col_nrm < 1e-10).to(torch.float64)
+            w_perp = w_perp + guard_add
+        q_w, r_w = torch.linalg.qr(w_perp, mode="reduced")
+        d_sign = torch.where(torch.diagonal(r_w).detach() >= 0.0, 1.0, -1.0)
+        w_orth_whitened = m_supp_64 * (q_w * d_sign.unsqueeze(0))
+        w_orth = (m_supp_64 * self.gf_pinv_sqrt.unsqueeze(1) * w_orth_whitened).to(self.W_raw.dtype)
 
         if return_q_act and return_whitened:
             q_act = (self.gf_pinv_sqrt.unsqueeze(1) * q_act_tilde).to(self.W_raw.dtype)
@@ -1578,7 +1678,7 @@ class BifurcatedDecoder(nn.Module):
         eb_eta_orth: torch.Tensor,
         w_orth_whitened_cached: Optional[torch.Tensor] = None,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Computes V_{ctrl,BBP}-preserving Tikhonov-Polar live detached dual input shield (A_in_live, A_out_live)."""
+        """Computes V_{ctrl,BBP}-preserving Euclidean log1p(CP10K) Tikhonov-Polar live input shield (||I - Q Q^T||_2 == 1)."""
         if self.n_latent_orth <= 0:
             return None, None
         w_orth_w_64 = (
@@ -1588,40 +1688,44 @@ class BifurcatedDecoder(nn.Module):
                 device=self.m_state.device, dtype=torch.float64
             )
         )
-        m_st_64 = self.m_state.to(torch.float64).unsqueeze(1)
+        m_supp_64 = (self.m_state * self.r_ctrl_support).to(torch.float64).unsqueeze(1)
+        mu0_64 = 1e4 * self.p_ctrl.detach().to(device=w_orth_w_64.device, dtype=torch.float64)
+        j0_col = ((mu0_64 / (1.0 + mu0_64)) * self.r_ctrl_support.to(torch.float64)).unsqueeze(1)
+        w_cp = m_supp_64 * ((j0_col * self.gf_pinv_sqrt.unsqueeze(1)) * w_orth_w_64)
         k_bbp = int(
             max(0, min(int(self.n_ctrl_bbp_excl.item()), int(self.b_ctrl_bbp_excl.shape[1])))
         )
-        if k_bbp > 0:
-            b_bbp = self.b_ctrl_bbp_excl[:, :k_bbp]
-            w_safe = m_st_64 * (w_orth_w_64 - b_bbp @ (b_bbp.transpose(0, 1) @ w_orth_w_64))
-        else:
-            q0 = self.q0_state
-            w_safe = m_st_64 * (w_orth_w_64 - q0 @ (q0.transpose(0, 1) @ w_orth_w_64))
+        k_cf = int(max(0, min(int(self.k_bbp_cycfree.item()), int(self.v_bbp_cycfree.shape[1]))))
+        sh_parts = [self.b_ctrl_bbp_excl[:, :k_bbp] if k_bbp > 0 else self.q0_state]
+        if k_cf > 0:
+            sh_parts.append(self.v_bbp_cycfree[:, :k_cf])
+        b_sh_cp = m_supp_64 * self._orth_cols_64(
+            m_supp_64 * (self.gf_pinv_sqrt.unsqueeze(1) * torch.cat(sh_parts, dim=1))
+        )
+        w_cp_safe = m_supp_64 * (w_cp - b_sh_cp @ (b_sh_cp.transpose(0, 1) @ w_cp))
 
         gamma_tik = 1.0 / float(max(self.n_latent_act, 1))
-        d_orth = int(w_safe.shape[1])
+        d_orth = int(w_cp_safe.shape[1])
         gram_reg = (
-            w_safe.transpose(0, 1) @ w_safe
-            + gamma_tik * torch.eye(d_orth, device=w_safe.device, dtype=torch.float64)
+            w_cp_safe.transpose(0, 1) @ w_cp_safe
+            + gamma_tik * torch.eye(d_orth, device=w_cp_safe.device, dtype=torch.float64)
         )
         eta_sqrt_64 = torch.sqrt(
             eb_eta_orth.detach()
-            .to(device=w_safe.device, dtype=torch.float64)
+            .to(device=w_cp_safe.device, dtype=torch.float64)
             .clamp(min=0.0, max=1.0)
         ).unsqueeze(0)
-        col_surv_64 = torch.sqrt(w_safe.pow(2).sum(dim=0, keepdim=True)).clamp(
+        w_cp_nrm = torch.sqrt(w_cp.pow(2).sum(dim=0, keepdim=True)).clamp(min=1e-8)
+        col_surv_64 = (torch.sqrt(w_cp_safe.pow(2).sum(dim=0, keepdim=True)) / w_cp_nrm).clamp(
             min=0.0, max=1.0
         )
-        q_enc_live = (
-            m_st_64
-            * (w_safe @ SafeSymInvSqrt.apply(gram_reg, 1e-12))
+        q_cp_enc = (
+            m_supp_64
+            * (w_cp_safe @ SafeSymInvSqrt.apply(gram_reg, 1e-12))
             * (eta_sqrt_64 * col_surv_64)
         )
-        out_dtype = self.W_raw.dtype
-        a_in_live = (self.gf_sqrt.unsqueeze(1) * q_enc_live).to(dtype=out_dtype)
-        a_out_live = (self.gf_pinv_sqrt.unsqueeze(1) * q_enc_live).to(dtype=out_dtype)
-        return a_in_live, a_out_live
+        a_live = q_cp_enc.to(dtype=self.W_raw.dtype)
+        return a_live, a_live
 
     @torch.no_grad()
     def get_ood_excl_basis(
@@ -1651,16 +1755,29 @@ class BifurcatedDecoder(nn.Module):
                 device=self.W_raw.device, dtype=torch.float64
             )
         m_od_64 = self.m_ood.to(torch.float64).unsqueeze(1)
+        r_supp_64 = self.r_ctrl_support.to(torch.float64).unsqueeze(1)
+        r_u_od_64 = (
+            self.u_act_reliability.detach()
+            .to(device=j_sec_64.device, dtype=torch.float64)
+            .clamp(min=0.0, max=1.0)
+            .unsqueeze(0)
+        )
         q0_od = self.q0_ood
-        j_in_od = self.g_cell_ood_sqrt.unsqueeze(1) * j_sec_64 + 1e-12 * self.E_guard_ood
+        j_in_od = self.g_cell_ood_sqrt.unsqueeze(1) * (r_supp_64 * (j_sec_64 * r_u_od_64))
         j_safe_od = m_od_64 * (j_in_od - q0_od @ (q0_od.transpose(0, 1) @ j_in_od))
-        q_act_od_raw, _ = torch.linalg.qr(j_safe_od, mode="reduced")
-        q_act_ood_tilde = m_od_64 * q_act_od_raw
+        u_jo, s_jo, _ = torch.linalg.svd(j_safe_od, full_matrices=False)
+        if s_jo.numel() > 0 and float(s_jo[0].item()) > 1e-6:
+            keep_jo = (s_jo > (0.05 * s_jo[0])) & (s_jo > 1e-6)
+            q_act_ood_tilde = m_od_64 * u_jo[:, keep_jo]
+        else:
+            q_act_ood_tilde = m_od_64[:, :0]
 
         w_orth_od_in = self.g_cell_ood_sqrt.unsqueeze(1) * w_orth_64
         w_orth_od_1 = w_orth_od_in - q0_od @ (q0_od.transpose(0, 1) @ w_orth_od_in)
         w_orth_od_perp = m_od_64 * (
             w_orth_od_1 - q_act_ood_tilde @ (q_act_ood_tilde.transpose(0, 1) @ w_orth_od_1)
+            if q_act_ood_tilde.shape[1] > 0
+            else w_orth_od_1
         )
         parts = [q0_od, q_act_ood_tilde]
         u_wo, s_wo, _ = torch.linalg.svd(w_orth_od_perp, full_matrices=False)
@@ -1715,20 +1832,28 @@ class BifurcatedDecoder(nn.Module):
             return w_ood, w_ood_whitened.to(self.W_ood_raw.dtype)
         return w_ood
 
+    def get_denovo_weight(self) -> torch.Tensor:
+        dev, dt = self.W_denovo.device, self.W_denovo.dtype
+        m_dn = (self.m_state * (1.0 - self.r_ctrl_support)).to(device=dev, dtype=dt).unsqueeze(1)
+        sig_p = self.sigma_prog.to(device=dev, dtype=dt)
+        return (10.0 * sig_p * m_dn) * self.W_denovo
+
     def get_effective_state_head_weight(self) -> torch.Tensor:
-        """Returns [W_act_proj, sigma_prog * W_orth] in R^{G x (n_hidden + D_perp)} for exact downstream projection."""
+        """Returns [W_act_proj, sigma_prog * W_orth + W_denovo_m] in R^{G x (n_hidden + D_perp)}."""
         dev = self.main_head.weight.device
         dt = self.main_head.weight.dtype
         m_st = self.m_state.to(device=dev, dtype=dt).unsqueeze(1)
+        m_supp = m_st * self.r_ctrl_support.to(device=dev, dtype=dt).unsqueeze(1)
         p_st = self.p_state_tilde.to(device=dev, dtype=dt).unsqueeze(1)
-        r_supp_col = self.r_ctrl_support.to(device=dev, dtype=dt).unsqueeze(1)
-        w_act_raw = r_supp_col * self.main_head.weight
-        w_act_eff = m_st * (w_act_raw - (p_st * w_act_raw).sum(dim=0, keepdim=True))
+        p_supp = (m_supp * p_st) / (m_supp * p_st).sum(dim=0, keepdim=True).clamp(min=1e-12)
+        w_main = self.main_head.weight
+        w_act_eff = m_supp * (w_main - (p_supp * w_main).sum(dim=0, keepdim=True))
         w_orth = self.get_stiefel_basis()
         gf_col = self.gf_sqrt.pow(2).to(device=dev, dtype=dt).unsqueeze(1)
         w_act_proj = w_act_eff - w_orth @ ((w_orth * gf_col).transpose(0, 1) @ w_act_eff)
         sig_p = self.sigma_prog.to(device=w_orth.device, dtype=w_orth.dtype)
-        return torch.cat([w_act_proj, sig_p * w_orth], dim=1)
+        w_dn = self.get_denovo_weight().to(device=w_orth.device, dtype=w_orth.dtype)
+        return torch.cat([w_act_proj, sig_p * w_orth + w_dn], dim=1)
 
     def decode_batch_logits(
         self,
@@ -1812,7 +1937,8 @@ class BifurcatedDecoder(nn.Module):
             z_act, return_hidden=True, w_orth_cached=w_orth
         )
         sig_p = self.sigma_prog.to(device=w_orth.device, dtype=w_orth.dtype)
-        dh_perp = F.linear(z_perp, sig_p * w_orth)
+        w_dn = self.get_denovo_weight().to(device=w_orth.device, dtype=w_orth.dtype)
+        dh_perp = F.linear(z_perp, sig_p * w_orth) + F.linear(z_perp.detach(), w_dn)
         h_state = h_act + dh_perp
         h_batch = self.decode_batch_logits(
             batch_index,
@@ -1862,7 +1988,9 @@ class BifurcatedDecoder(nn.Module):
             w_orth_cached=w_orth,
         )
         sig_p = self.sigma_prog.to(device=w_orth.device, dtype=w_orth.dtype)
+        w_dn = self.get_denovo_weight().to(device=w_orth.device, dtype=w_orth.dtype)
         dh_perp = F.linear(z_perp, sig_p * w_orth)
+        dh_dn = F.linear(z_perp.detach(), w_dn)
         h_batch = self.decode_batch_logits(
             batch_index,
             z_state.shape[0],
@@ -1873,9 +2001,9 @@ class BifurcatedDecoder(nn.Module):
             w_orth_cached=w_orth,
         )
         eta_base = h_cycle + h_cyc_pleio + h_act + h_batch
-        eta_on = eta_base + dh_perp
+        eta_on = eta_base + dh_perp + dh_dn
         if return_parts:
-            eta_stage1a = eta_base + dh_perp.detach()
+            eta_stage1a = eta_base + dh_perp.detach() + dh_dn
             p_c = self.p_ctrl.to(device=h_act.device, dtype=h_act.dtype).clamp(min=1e-12)
             log_p_c = torch.log(p_c)
             p_st = self.p_state_tilde.to(device=h_act.device, dtype=h_act.dtype)
@@ -1985,6 +2113,7 @@ class PertVI_Inference(nn.Module):
         self.register_buffer("cycle_gene_mask", cyc_m, persistent=True)
         self.register_buffer("m_state", (1.0 - st_excl).clamp(0.0, 1.0), persistent=True)
         self.register_buffer("m_ood", (1.0 - ood_quar).clamp(0.0, 1.0), persistent=True)
+        self.register_buffer("r_ctrl_support", torch.ones(self.n_input, dtype=torch.float32), persistent=True)
         self.register_buffer(
             "batch_cp10k_offset",
             torch.zeros(self.n_batch, self.n_input, dtype=torch.float32),
@@ -2074,11 +2203,18 @@ class PertVI_Inference(nn.Module):
         cyc_mask = self.cycle_gene_mask.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
         m_st = self.m_state.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
 
+        b_off = None
+        if self.use_batch and batch_index is not None:
+            b_idx = batch_index.reshape(-1).long().clamp(0, self.n_batch - 1)
+            b_off = self.batch_cp10k_offset.to(device=x_cp10k.device, dtype=x_cp10k.dtype)[b_idx]
+
         emp_go_scores = None
         emp_ribbon_2d = None
         cycle_rel_gate = None
         if self.use_go_cycle_encoder:
             x_cp10k_cyc_full = self.encoder_cycle.compute_robust_cp10k(x_nonneg)
+            if b_off is not None:
+                x_cp10k_cyc_full = x_cp10k_cyc_full - b_off
             emp_go_scores, emp_ribbon_2d, cycle_rel_gate = (
                 self.encoder_cycle.compute_empirical_go_targets(x_cp10k_cyc_full)
             )
@@ -2087,7 +2223,8 @@ class PertVI_Inference(nn.Module):
                 x_cyc, emp_ribbon_2d=emp_ribbon_2d, cycle_rel_gate=cycle_rel_gate
             )
         else:
-            x_cyc = x_cp10k * cyc_mask.unsqueeze(0)
+            x_cyc_cp = x_cp10k - b_off if b_off is not None else x_cp10k
+            x_cyc = x_cyc_cp * cyc_mask.unsqueeze(0)
             q_m_cycle, q_v_cycle, u_cycle_sample, u_cycle_go_enc = self.encoder_cycle(x_cyc)
 
         # Detached 6D cylindrical harmonics for cycle decoder & OOD, and pure 4D angular
@@ -2101,24 +2238,21 @@ class PertVI_Inference(nn.Module):
         c_cycle_ang_det = (
             c_cycle_det[:, [0, 1, 4, 5]] if self.n_latent_cycle == 3 else c_cycle_det
         )
-        x_state_cp = x_cp10k
-        if self.use_batch and batch_index is not None:
-            b_idx = batch_index.reshape(-1).long().clamp(0, self.n_batch - 1)
-            b_off = self.batch_cp10k_offset.to(device=x_cp10k.device, dtype=x_cp10k.dtype)[b_idx]
-            x_state_cp = x_cp10k - b_off
-        x_state = x_state_cp * m_st.unsqueeze(0)
+        x_state_cp = x_cp10k - b_off if b_off is not None else x_cp10k
+        m_supp = m_st * self.r_ctrl_support.to(device=x_cp10k.device, dtype=x_cp10k.dtype)
+        x_state = x_state_cp * m_supp.unsqueeze(0)
         if self.n_latent_orth > 0 and (a_in_live is not None) and (a_out_live is not None):
-            y0_st = self.y_ctrl_cp_0.to(device=x_state.device, dtype=x_state.dtype) * m_st
+            y0_st = self.y_ctrl_cp_0.to(device=x_state.device, dtype=x_state.dtype) * m_supp
             a_in = a_in_live.to(device=x_state.device, dtype=x_state.dtype)
             a_out = a_out_live.to(device=x_state.device, dtype=x_state.dtype)
             dy_st = x_state - y0_st.unsqueeze(0)
-            x_state = (x_state - (dy_st @ a_in) @ a_out.transpose(0, 1)) * m_st.unsqueeze(0)
+            x_state = (x_state - (dy_st @ a_in) @ a_out.transpose(0, 1)) * m_supp.unsqueeze(0)
         elif self.n_latent_orth > 0 and bool(self.has_enc_perp_proj.item()):
-            y0_st = self.y_ctrl_cp_0.to(device=x_state.device, dtype=x_state.dtype) * m_st
+            y0_st = self.y_ctrl_cp_0.to(device=x_state.device, dtype=x_state.dtype) * m_supp
             a_in = self.w_enc_perp_in.to(device=x_state.device, dtype=x_state.dtype)
             a_out = self.w_enc_perp_out.to(device=x_state.device, dtype=x_state.dtype)
             dy_st = x_state - y0_st.unsqueeze(0)
-            x_state = (x_state - (dy_st @ a_in) @ a_out.transpose(0, 1)) * m_st.unsqueeze(0)
+            x_state = (x_state - (dy_st @ a_in) @ a_out.transpose(0, 1)) * m_supp.unsqueeze(0)
         q_m_act, q_v_act, u_act_sample = self.encoder_state(x_state)
 
         u_state_det = F.pad(q_m_act, (0, self.n_latent_orth), value=0.0)

@@ -1,6 +1,6 @@
 # PertVI: Disentangled Variational Inference for Perturbation Response
 
-[![Release](https://img.shields.io/badge/version-v0.5.6-blue.svg)](https://github.com/lenore-yue/PertVI/tree/v0.5.6)
+[![Release](https://img.shields.io/badge/version-v0.5.9-blue.svg)](https://github.com/lenore-yue/PertVI/tree/v0.5.9)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-brightgreen.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-orange.svg)](https://pytorch.org/)
 [![scvi-tools](https://img.shields.io/badge/built%20with-scvi--tools-purple.svg)](https://scvi-tools.org/)
@@ -19,7 +19,7 @@ Specifically, PertVI uses three latent encoders operating without perturbation o
 Install `pertvi` from source in Python >= 3.9 (requires `torch>=2.0`, `scvi-tools>=1.0`, `scanpy`, `numpy`, `pandas`, `scipy`, and `scikit-learn`):
 
 ```bash
-git clone -b v0.5.6 https://github.com/lenore-yue/PertVI.git
+git clone -b v0.5.9 https://github.com/lenore-yue/PertVI.git
 cd PertVI
 pip install -e .
 ```

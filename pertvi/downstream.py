@@ -783,10 +783,17 @@ def compute_counterfactual_causal_score(
     norm_scale = str(scale).lower().strip()
     if norm_scale in ("cp10k_log1p", "cp10k", "log1p_cp10k"):
         use_cp10k_scale = True
+        use_logprob_scale = False
+    elif norm_scale in ("log_prob", "log_rate", "log_softmax", "logp"):
+        use_cp10k_scale = True
+        use_logprob_scale = True
     elif norm_scale in ("logit", "logits", "linear"):
         use_cp10k_scale = False
+        use_logprob_scale = False
     else:
-        raise ValueError(f"Unsupported scale='{scale}'. Use 'cp10k_log1p' or 'logit'.")
+        raise ValueError(
+            f"Unsupported scale='{scale}'. Use 'cp10k_log1p', 'logit', or 'log_prob'."
+        )
 
     gen = model.module.generative_net
     use_cyc_pleio_cf = (
@@ -913,10 +920,15 @@ def compute_counterfactual_causal_score(
             b_exp_0 = b_idx_single.expand(z_ntc_base.shape[0]) if b_idx_single is not None else None
             eta_cyc_0_use = h_cyc_ntc_cells if h_cyc_ntc_cells is not None else h_cy0_ccs
             if use_cp10k_scale and w_orth_ccs is not None and eta_cyc_0_use is not None:
+                def _prob_readout_ccs(eta_t: torch.Tensor) -> torch.Tensor:
+                    if use_logprob_scale:
+                        return F.log_softmax(eta_t, dim=-1)
+                    return torch.log1p(1e4 * F.softmax(eta_t, dim=-1))
+
                 hst_0, _, hb_0 = gen.decode_state_logits(
                     z_ntc_base, batch_index=b_exp_0, w_orth_cached=w_orth_ccs
                 )
-                y_cp_base_mean = torch.log1p(1e4 * F.softmax(eta_cyc_0_use + hst_0 + hb_0, dim=-1)).mean(dim=0)
+                y_cp_base_mean = _prob_readout_ccs(eta_cyc_0_use + hst_0 + hb_0).mean(dim=0)
                 if bool(debias_null) and u_ntc_t.shape[0] >= 2:
                     d_jac = min(d_act_ccs, int(z_ntc_base.shape[1]))
                     eps_j = 1e-3
@@ -931,8 +943,8 @@ def compute_counterfactual_causal_score(
                         du_j[:, d_i] = eps_j
                         hp_j, _, hbp_j = gen.decode_state_logits(z_ntc_base + du_j, batch_index=b_exp_0, w_orth_cached=w_orth_ccs)
                         hm_j, _, hbm_j = gen.decode_state_logits(z_ntc_base - du_j, batch_index=b_exp_0, w_orth_cached=w_orth_ccs)
-                        yp_j = torch.log1p(1e4 * F.softmax(eta_cyc_0_use + hp_j + hbp_j, dim=-1)).mean(dim=0)
-                        ym_j = torch.log1p(1e4 * F.softmax(eta_cyc_0_use + hm_j + hbm_j, dim=-1)).mean(dim=0)
+                        yp_j = _prob_readout_ccs(eta_cyc_0_use + hp_j + hbp_j).mean(dim=0)
+                        ym_j = _prob_readout_ccs(eta_cyc_0_use + hm_j + hbm_j).mean(dim=0)
                         j_mat[d_i] = (((yp_j - ym_j) / (2.0 * eps_j)).detach().cpu().numpy().astype(np.float64)) * m_j_np
                     cov_u0 = np.atleast_2d(np.cov(u_ntc_t[:, :d_jac].detach().cpu().numpy().astype(np.float64), rowvar=False))
                     unit_null_var_c = max(float(np.sum((cov_u0 @ j_mat) * j_mat)), 0.0)
@@ -995,7 +1007,7 @@ def compute_counterfactual_causal_score(
                 if use_cp10k_scale and y_cp_base_mean is not None and w_orth_ccs is not None:
                     hst_cf, _, hb_cf = gen.decode_state_logits(z_cf, batch_index=b_exp_0, w_orth_cached=w_orth_ccs)
                     eta_cyc_cf_use = eta_cyc_cf_cells if eta_cyc_cf_cells is not None else eta_cyc_0_use
-                    y_cp_cf_mean = torch.log1p(1e4 * F.softmax(eta_cyc_cf_use + hst_cf + hb_cf, dim=-1)).mean(dim=0)
+                    y_cp_cf_mean = _prob_readout_ccs(eta_cyc_cf_use + hst_cf + hb_cf).mean(dim=0)
                     gene_t = y_cp_cf_mean - y_cp_base_mean
                     if m_st_ccs is not None and not use_cyc_pleio_cf:
                         gene_t = gene_t * m_st_ccs
@@ -1116,6 +1128,7 @@ def compute_momentum_score(
     batch_index: Optional[int] = None,
     ood_val: Optional[float] = None,
     device: Optional[Union[str, torch.device]] = None,
+    scale: str = "logit",
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame], Dict[str, pd.DataFrame]]:
     """
     Compute path-integrated PertVI perturbation momentum scores along latent transition trajectories.
@@ -1508,42 +1521,30 @@ def compute_momentum_score(
                 z_full = torch.cat([z_input, ood_exp], dim=-1)
             return gen.main_hidden(z_full)
 
-    # 7. Evaluate Control Path Once: (T, 128)
+    norm_mom_scale = str(scale).lower().strip()
+    if norm_mom_scale in ("logit", "logits", "linear"):
+        mom_scale_mode = "logit"
+    elif norm_mom_scale in ("cp10k_log1p", "cp10k", "log1p_cp10k"):
+        mom_scale_mode = "cp10k_log1p"
+    elif norm_mom_scale in ("log_prob", "log_rate", "log_softmax", "logp"):
+        mom_scale_mode = "log_prob"
+    else:
+        raise ValueError(
+            f"Unsupported scale='{scale}'. Use 'logit', 'cp10k_log1p', or 'log_prob'."
+        )
+
+    # 7. Evaluate Control & Perturbation Paths
     if is_m7:
         z_ctrl_path = torch.stack(
             [film.modulate_state_eval(path_tensor, c_idx) for c_idx in ctrl_indices], dim=0
         ).mean(dim=0)
     else:
         z_ctrl_path = (1.0 + g_ctrl) * path_tensor + b_ctrl
-    h_ctrl_path = decode_hidden(z_ctrl_path)
-
-    # 8. Factored Hidden-Space Momentum Accumulation
-    delta_h_dict: Dict[str, torch.Tensor] = {}
-    tiv_dict: Dict[str, torch.Tensor] = {}
-    ld_dict: Dict[str, torch.Tensor] = {}
 
     active_perts = [p for p in all_perts if p in sample_idx_map]
     if not active_perts:
         raise ValueError("None of the requested perturbations were found in the model categorical mapping.")
 
-    for p in active_perts:
-        if is_m7:
-            z_p_path = film.modulate_state_eval(path_tensor, sample_idx_map[p])
-        else:
-            g_p, b_p = film_dict[p]
-            z_p_path = (1.0 + g_p) * path_tensor + b_p
-        h_p_path = decode_hidden(z_p_path)
-
-        diff_h = h_p_path - h_ctrl_path  # (T, 128)
-        delta_h_dict[p] = diff_h.mean(dim=0)  # (128,)
-
-        if return_decomposition:
-            tiv_dict[p] = diff_h.var(dim=0)
-            ld_dict[p] = diff_h[-1] - diff_h[0]
-
-    delta_h_mat = torch.stack([delta_h_dict[p] for p in active_perts], dim=1)  # (128, n_perts)
-
-    # 9. Output Projections
     if pathway_dict is not None or W_pathway is not None:
         compute_pathways = True
     if return_gene_scores is None:
@@ -1563,42 +1564,135 @@ def compute_momentum_score(
 
     results: Dict[str, pd.DataFrame] = {}
 
-    if return_gene_scores or return_decomposition:
-        if getattr(gen, "is_v050_stiefel", False):
-            W_head = gen.get_effective_state_head_weight().detach().to(device)
-        else:
-            W_head = gen.main_head.weight.detach().to(device)  # (G, 128)
-        gene_mom = torch.matmul(W_head, delta_h_mat).cpu().numpy()
-        df_genes = pd.DataFrame(gene_mom, index=gene_names, columns=active_perts)
-        results["gene"] = df_genes
+    if mom_scale_mode == "logit":
+        h_ctrl_path = decode_hidden(z_ctrl_path)
+        delta_h_dict: Dict[str, torch.Tensor] = {}
+        tiv_dict: Dict[str, torch.Tensor] = {}
+        ld_dict: Dict[str, torch.Tensor] = {}
 
-        if return_decomposition:
-            tiv_mat = torch.stack([tiv_dict[p] for p in active_perts], dim=1)
-            ld_mat = torch.stack([ld_dict[p] for p in active_perts], dim=1)
-            results["tiv"] = pd.DataFrame(
-                torch.matmul(W_head.abs(), tiv_mat).cpu().numpy(), index=gene_names, columns=active_perts
-            )
-            results["ld"] = pd.DataFrame(
-                torch.matmul(W_head, ld_mat).cpu().numpy(), index=gene_names, columns=active_perts
+        for p in active_perts:
+            if is_m7:
+                z_p_path = film.modulate_state_eval(path_tensor, sample_idx_map[p])
+            else:
+                g_p, b_p = film_dict[p]
+                z_p_path = (1.0 + g_p) * path_tensor + b_p
+            h_p_path = decode_hidden(z_p_path)
+            diff_h = h_p_path - h_ctrl_path
+            delta_h_dict[p] = diff_h.mean(dim=0)
+            if return_decomposition:
+                tiv_dict[p] = diff_h.var(dim=0)
+                ld_dict[p] = diff_h[-1] - diff_h[0]
+
+        delta_h_mat = torch.stack([delta_h_dict[p] for p in active_perts], dim=1)
+
+        if return_gene_scores or return_decomposition:
+            if getattr(gen, "is_v050_stiefel", False):
+                W_head = gen.get_effective_state_head_weight().detach().to(device)
+            else:
+                W_head = gen.main_head.weight.detach().to(device)
+            gene_mom = torch.matmul(W_head, delta_h_mat).cpu().numpy()
+            results["gene"] = pd.DataFrame(gene_mom, index=gene_names, columns=active_perts)
+            if return_decomposition:
+                tiv_mat = torch.stack([tiv_dict[p] for p in active_perts], dim=1)
+                ld_mat = torch.stack([ld_dict[p] for p in active_perts], dim=1)
+                results["tiv"] = pd.DataFrame(
+                    torch.matmul(W_head.abs(), tiv_mat).cpu().numpy(), index=gene_names, columns=active_perts
+                )
+                results["ld"] = pd.DataFrame(
+                    torch.matmul(W_head, ld_mat).cpu().numpy(), index=gene_names, columns=active_perts
+                )
+
+        if compute_pathways:
+            if W_pathway is not None:
+                W_path_t = torch.as_tensor(W_pathway, dtype=torch.float32, device=device)
+                p_names = (
+                    pathway_names
+                    if pathway_names is not None
+                    else [f"Pathway_{i}" for i in range(W_path_t.shape[0])]
+                )
+            elif pathway_dict is not None:
+                W_np, p_names = build_pathway_head_operator(model, pathway_dict, gene_names=gene_names)
+                W_path_t = torch.tensor(W_np, dtype=torch.float32, device=device)
+            else:
+                raise ValueError("compute_pathways=True requires 'pathway_dict' or 'W_pathway' to be provided.")
+            path_mom = torch.matmul(W_path_t, delta_h_mat).cpu().numpy()
+            df_path = pd.DataFrame(path_mom, index=p_names, columns=active_perts)
+    else:
+        is_stief = getattr(gen, "is_v050_stiefel", False)
+        w_orth_mom = gen.get_stiefel_basis().detach().to(device) if is_stief else None
+        h_cy0_mom = (
+            gen.decode_cycle_logits(torch.zeros((1, int(gen.n_latent_cycle)), device=device))[0].detach()
+            if hasattr(gen, "decode_cycle_logits")
+            else 0.0
+        )
+        m_st_mom = (
+            gen.m_state.detach().to(device=device, dtype=torch.float32).unsqueeze(0)
+            if is_stief
+            else 1.0
+        )
+
+        def _decode_gene_scale(z_in: torch.Tensor) -> torch.Tensor:
+            if is_stief:
+                b_exp = b_idx_t.expand(z_in.shape[0]) if b_idx_t is not None else None
+                hst, _, hb = gen.decode_state_logits(z_in, batch_index=b_exp, w_orth_cached=w_orth_mom)
+                eta_tot = h_cy0_mom + hst + hb
+            else:
+                eta_tot = gen.main_head(decode_hidden(z_in))
+            if mom_scale_mode == "cp10k_log1p":
+                return torch.log1p(1e4 * F.softmax(eta_tot, dim=-1))
+            return F.log_softmax(eta_tot, dim=-1)
+
+        y_ctrl_path = _decode_gene_scale(z_ctrl_path)
+        g_mom_cols: List[torch.Tensor] = []
+        g_tiv_cols: List[torch.Tensor] = []
+        g_ld_cols: List[torch.Tensor] = []
+        for p in active_perts:
+            if is_m7:
+                z_p_path = film.modulate_state_eval(path_tensor, sample_idx_map[p])
+            else:
+                g_p, b_p = film_dict[p]
+                z_p_path = (1.0 + g_p) * path_tensor + b_p
+            diff_y = (_decode_gene_scale(z_p_path) - y_ctrl_path) * m_st_mom
+            g_mom_cols.append(diff_y.mean(dim=0))
+            if return_decomposition:
+                g_tiv_cols.append(diff_y.var(dim=0))
+                g_ld_cols.append(diff_y[-1] - diff_y[0])
+
+        gene_mom_t = torch.stack(g_mom_cols, dim=1)
+        if return_gene_scores or return_decomposition:
+            results["gene"] = pd.DataFrame(gene_mom_t.cpu().numpy(), index=gene_names, columns=active_perts)
+            if return_decomposition:
+                results["tiv"] = pd.DataFrame(
+                    torch.stack(g_tiv_cols, dim=1).cpu().numpy(), index=gene_names, columns=active_perts
+                )
+                results["ld"] = pd.DataFrame(
+                    torch.stack(g_ld_cols, dim=1).cpu().numpy(), index=gene_names, columns=active_perts
+                )
+
+        if compute_pathways:
+            if pathway_dict is not None:
+                M_np, p_names = build_pathway_incidence_matrix(
+                    pathway_dict=pathway_dict, gene_names=gene_names, normalize_rows=True
+                )
+                M_path_t = torch.tensor(M_np, dtype=torch.float32, device=device)
+            elif W_pathway is not None:
+                M_path_t = torch.as_tensor(W_pathway, dtype=torch.float32, device=device)
+                if M_path_t.shape[1] != gene_mom_t.shape[0]:
+                    raise ValueError(
+                        f"scale='{scale}' requires pathway_dict or gene-space W_pathway of shape (n_pathways, {gene_mom_t.shape[0]})."
+                    )
+                p_names = (
+                    pathway_names
+                    if pathway_names is not None
+                    else [f"Pathway_{i}" for i in range(M_path_t.shape[0])]
+                )
+            else:
+                raise ValueError("compute_pathways=True requires 'pathway_dict' or 'W_pathway' to be provided.")
+            df_path = pd.DataFrame(
+                torch.matmul(M_path_t, gene_mom_t).cpu().numpy(), index=p_names, columns=active_perts
             )
 
     if compute_pathways:
-        if W_pathway is not None:
-            W_path_t = torch.as_tensor(W_pathway, dtype=torch.float32, device=device)
-            p_names = (
-                pathway_names
-                if pathway_names is not None
-                else [f"Pathway_{i}" for i in range(W_path_t.shape[0])]
-            )
-        elif pathway_dict is not None:
-            W_np, p_names = build_pathway_head_operator(model, pathway_dict, gene_names=gene_names)
-            W_path_t = torch.tensor(W_np, dtype=torch.float32, device=device)
-        else:
-            raise ValueError("compute_pathways=True requires 'pathway_dict' or 'W_pathway' to be provided.")
-
-        path_mom = torch.matmul(W_path_t, delta_h_mat).cpu().numpy()
-        df_path = pd.DataFrame(path_mom, index=p_names, columns=active_perts)
-
         if standardize:
             if calibrate_ncg:
                 if ncg_list is None or len(ncg_list) < 2:

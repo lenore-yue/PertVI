@@ -29,7 +29,7 @@ from .downstream import (
     compute_clean_ood_signature,
 )
 
-__version__ = "0.5.6"
+__version__ = "0.5.9"
 
 __all__ = [
     "__version__",
