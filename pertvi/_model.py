@@ -684,7 +684,7 @@ class PertVI(RNASeqMixin, VAEMixin, BaseModelClass):
                 "z_base": [],
                 "z_final": [],
             }
-            opt_keys = ("u_cycle_go", "z_cycle_go", "u_cycle_go_enc", "emp_go_scores")
+            opt_keys = ("v_decode_det", "u_cycle_go", "z_cycle_go", "u_cycle_go_enc", "emp_go_scores")
             opt_buffers = {k: [] for k in opt_keys}
 
             for tensors in scdl:

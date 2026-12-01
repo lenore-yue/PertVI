@@ -58,7 +58,7 @@ model.train(
 )
 
 # 3. Extract disentangled latent spaces into adata.obsm["X_<key>"]
-# Keys: "u_cycle", "u_state", "v_ood", "z_cycle", "z_state", "z_shift", "z_base", "z_final"
+# Keys: "u_cycle", "u_state", "v_ood", "v_decode_det", "z_cycle", "z_state", "z_shift", "z_base", "z_final"
 latents = model.get_disentangled_latents(adata, populate_obsm=True)
 
 # Optional perturbation-focused view [0.5 * z_act, z_perp] for single-cell k-NN / UMAP
@@ -76,10 +76,9 @@ model.save("pertvi_model/", overwrite=True)
 
 ## Downstream
 
-From the learned baseline manifolds (`X_u_state`, `X_v_ood`), `pertvi` computes condition-matched latent displacement (`compute_elsd`), Coupled- and State-Counterfactual Causal Scores (`compute_ccs`), path-integrated perturbation momentum (`compute_momentum_score`), and batch-harmonized or counterfactual expression profiles (`model.get_normalized_expression`). Off-manifold displacement ($d_{\mathrm{ood}}$) is the Euclidean distance from each perturbation centroid to the control centroid in `X_v_ood`.
+From the learned baseline and post-intervention manifolds (`X_u_state`, `X_z_state`, `X_v_ood`, `X_v_decode_det`), `pertvi` computes condition-matched latent displacement (`compute_elsd`), the Counterfactual Causal Score triad (`compute_state_ccs`, `compute_direct_film_ccs`, `compute_coupled_ccs`), path-integrated perturbation momentum (`compute_momentum_score` on `log1p(CP10K)` scale), null-calibrated off-manifold rim displacement (`compute_ood_distance`), Stage-2 conditional-softmax stress signatures (`compute_ood_signature`), and batch-harmonized or counterfactual expression profiles (`model.get_normalized_expression`).
 
 ```python
-import numpy as np
 import pertvi
 
 # 1. Empirical latent state displacement and inter-perturbation alignment
@@ -92,7 +91,8 @@ elsd = pertvi.compute_elsd(
 )
 alignment = pertvi.compute_pairwise_alignment(elsd, metric="cosine")
 
-# 2. Gene- and pathway-level Counterfactual Causal Scores (Coupled-CCS vs. State-CCS)
+# 2. Gene- and pathway-level Counterfactual Causal Score triad
+#    (State-CCS: endogenous shift; Direct-FiLM: d_p=0 off-support/GxE; Coupled-CCS: total on-manifold)
 ccs_coupled = pertvi.compute_coupled_ccs(
     adata,
     model,
@@ -101,6 +101,13 @@ ccs_coupled = pertvi.compute_coupled_ccs(
     control_group="NTC",
 )
 ccs_state = pertvi.compute_state_ccs(
+    adata,
+    model,
+    condition_key="condition",
+    pert_key="perturbation",
+    control_group="NTC",
+)
+ccs_direct_film = pertvi.compute_direct_film_ccs(
     adata,
     model,
     condition_key="condition",
@@ -121,7 +128,7 @@ ccs_pathway = pertvi.compute_ccs(
     ncg_list=ncg_list,
 )
 
-# 3. Path-integrated perturbation momentum along a basal state trajectory
+# 3. Path-integrated perturbation momentum along a basal state trajectory (default scale="cp10k_log1p")
 momentum = pertvi.compute_momentum_score(
     adata,
     model,
@@ -135,7 +142,7 @@ momentum = pertvi.compute_momentum_score(
     return_decomposition=True,    # returns {"gene": df, "tiv": df, "ld": df}
 )
 
-# 4. Counterfactual expression decoding and off-manifold displacement (d_ood)
+# 4. Counterfactual expression decoding and Stage-2 off-manifold (OOD) analysis
 ntc_adata = adata[adata.obs["perturbation"] == "NTC"].copy()
 cf_expr = model.get_normalized_expression(
     adata=ntc_adata,
@@ -143,12 +150,20 @@ cf_expr = model.get_normalized_expression(
     transform_batch="Donor_1",
 )
 
-ctrl_ood = adata.obsm["X_v_ood"][adata.obs["perturbation"] == "NTC"].mean(axis=0)
-d_ood = {
-    p: float(np.linalg.norm(adata.obsm["X_v_ood"][adata.obs["perturbation"] == p].mean(axis=0) - ctrl_ood))
-    for p in adata.obs["perturbation"].unique()
-    if p != "NTC"
-}
+ood_dist_df = pertvi.compute_ood_distance(
+    adata,
+    pert_key="perturbation",
+    control_group="NTC",
+    model=model,
+)
+ood_sig_df = pertvi.compute_ood_signature(
+    adata,
+    model,
+    pert_key="perturbation",
+    control_group="NTC",
+    method="mco",
+    scale="cp10k_log1p",
+)
 ```
 
 ## Citation
