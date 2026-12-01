@@ -76,7 +76,7 @@ model.save("pertvi_model/", overwrite=True)
 
 ## Downstream
 
-From the learned baseline and post-intervention manifolds (`X_u_state`, `X_z_state`, `X_v_ood`, `X_v_decode_det`), `pertvi` computes condition-matched latent displacement (`compute_elsd`), the Counterfactual Causal Score triad (`compute_state_ccs`, `compute_direct_film_ccs`, `compute_coupled_ccs`), path-integrated perturbation momentum (`compute_momentum_score` on `log1p(CP10K)` scale), null-calibrated off-manifold rim displacement (`compute_ood_distance`), Stage-2 conditional-softmax stress signatures (`compute_ood_signature`), and batch-harmonized or counterfactual expression profiles (`model.get_normalized_expression`).
+From the learned baseline and post-intervention manifolds (`X_u_state`, `X_z_state`, `X_v_ood`, `X_v_decode_det`), `pertvi` computes condition-matched latent displacement (`compute_elsd`), the Counterfactual Causal Score triad (`compute_state_ccs`, `compute_direct_film_ccs`, `compute_coupled_ccs`), path-integrated perturbation momentum (`compute_momentum_score` on `log1p(CP10K)` scale), null-calibrated off-manifold rim displacement (`compute_ood_distance`), Stage-2 conditional-softmax stress signatures (`compute_ood_signature`), and batch-harmonized or counterfactual expression profiles (`model.get_normalized_expression`). Full mathematical derivations and API documentation are provided in [`docs/downstream.md`](docs/downstream.md).
 
 ```python
 import pertvi
